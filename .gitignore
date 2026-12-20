@@ -1,0 +1,15 @@
+runtime/
+localai/
+memory/
+images/
+logs/
+history/
+config/password.json
+models/custom/
+*.gguf
+*.safetensors
+*.part
+__pycache__/
+*.bak-*
+.backup-*/
+NotoSansMonoCJKsc-Regular.otf

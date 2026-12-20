@@ -1,0 +1,5 @@
+{
+  "portable": true,
+  "menu": "deployed-models-only",
+  "note": "Program folder may live on any USB/drive. Models deploy into ./models; host data stays in localai."
+}

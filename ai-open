@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Install this optional Linux launcher once as /usr/local/bin/ai (shortcut command: ai).
+set -euo pipefail
+UUID=0a9dbff9-35b1-4eca-96d9-0f2cb7351eab
+TARGET=/mnt/ai
+privileged() {
+    if [[ $EUID -eq 0 ]]; then "$@";
+    elif command -v sudo >/dev/null 2>&1; then sudo "$@";
+    else echo "Root or sudo required to mount the AI disk." >&2; exit 1; fi
+}
+cd /
+root="$(findmnt -n -o TARGET --source "UUID=$UUID" 2>/dev/null || true)"
+if [[ -z "$root" ]]; then
+    if findmnt -n --mountpoint "$TARGET" >/dev/null 2>&1; then
+        echo "$TARGET is already occupied by another filesystem." >&2; exit 1
+    fi
+    privileged mkdir -p "$TARGET"
+    if [[ -n "$(ls -A "$TARGET")" ]]; then
+        echo "$TARGET is not empty; refusing to hide its contents." >&2; exit 1
+    fi
+    privileged mount -t ext4 -o nodev,nosuid "UUID=$UUID" "$TARGET"
+    root="$TARGET"
+fi
+[[ "$root" != *$'\n'* && "$(findmnt -n -o UUID --mountpoint "$root" 2>/dev/null)" == "$UUID" ]] || {
+    echo "Cannot identify one mounted AI partition." >&2; exit 1;
+}
+[[ -f "$root/ai" ]] || { echo "AI menu missing at $root/ai" >&2; exit 1; }
+exec bash "$root/ai" "$@"

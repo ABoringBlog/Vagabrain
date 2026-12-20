@@ -1,0 +1,542 @@
+#!/usr/bin/env bash
+# Portable NAS AI terminal menu; requires Bash and util-linux.
+set -uo pipefail
+UUID=0a9dbff9-35b1-4eca-96d9-0f2cb7351eab
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || exit 1
+export PYTHONDONTWRITEBYTECODE=1
+LOCALAI_DIR="$(python3 -B "$ROOT/local_storage.py" show)" || exit 1
+cd / || exit 1
+# UUID 不符不再硬退出: 标记后在进菜单前走 firstrun 初始化路径。
+PORTABLE=0; [[ -f "$ROOT/config/portable.json" ]] && PORTABLE=1
+uuid_mismatch=0
+if ((PORTABLE)); then uuid_mismatch=0; elif [[ "$(findmnt -n -o UUID --mountpoint "$ROOT" 2>/dev/null)" != "$UUID" ]]; then
+  uuid_mismatch=1
+fi
+
+# 启动密码门: 已设置密码时先验密码, 再跑 setup 向导/firstrun/菜单。
+# --check/--preview 不卡密码。
+case "${1:-}" in
+    ""|--english)
+        if [[ -t 0 && -t 1 && -f "$LOCALAI_DIR/config/password.json" ]]; then
+            python3 "$ROOT/firstrun.py" --password-gate || exit 1
+        fi;;
+esac
+source "$ROOT/setup.sh"
+keys=(fast balanced max)
+model_keys=(fast balanced max image:max image:balanced image:fast image:chroma image:lustify image:pixelwave image:bigasp image:pony upscale)
+declare -A visible_models=()
+names=("Qwen3.6-35B-A3B" "Qwen3.8 Flash-Next" "Qwen3.5-397B-A17B Opus")
+details=("35B / 3B active   Q4_K_M" "Flash-Next        Q3_K_M" "397B / 17B active Q3_K_M")
+folders=(qwen36-35b qwen38-flash-next qwen35-397b)
+files=(
+ "Qwen3.6-35B-A3B-Uncensored-xCloud-Q4_K_M.gguf"
+ "Qwen3.8-Flash-Next-Uncensored.Q3_K_M.gguf"
+ "Qwen3.5-397B-A17B-Opus-4.6-Reasoning-Uncensored-Q3_K_M.gguf"
+)
+sizes=(21166757664 94137093632 189510738752)
+selected=0; ((PORTABLE)) && selected=19
+message=""
+custom_rows=()
+refresh_custom() {
+    mapfile -t custom_rows < <(python3 -B "$ROOT/deploy-model.py" --list 2>/dev/null)
+    visible_models=()
+    while IFS=$'\t' read -r model_id model_label; do
+        [[ -n "$model_id" ]] && visible_models[$model_id]=1
+    done < <(python3 -B "$ROOT/model_admin.py" --list 2>/dev/null)
+    entries=$((25+${#custom_rows[@]}))
+}
+refresh_custom
+
+deployment_ready() {
+    ((PORTABLE)) && return 0
+    [[ -f "$ROOT/REPORT.md" ]] && grep -Fxq DEPLOYMENT_VERIFIED "$ROOT/REPORT.md"
+}
+model_state() {
+    local i="$1" path="$ROOT/models/${folders[$1]}/${files[$1]}" actual
+    if [[ -f "$path" ]]; then
+        actual="$(stat -c %s -- "$path" 2>/dev/null)" || { echo "READ ERROR"; return; }
+        if [[ "$actual" == "${sizes[$i]}" ]]; then
+            echo "READY"
+        else
+            echo "SIZE MISMATCH"
+        fi
+    elif [[ -f "$path.part" ]]; then
+        actual="$(stat -c %s -- "$path.part" 2>/dev/null)" || { echo "READ ERROR"; return; }
+        printf 'DOWNLOADING %d%%\n' "$((actual*100/sizes[i]))"
+    else
+        echo "NOT INSTALLED"
+    fi
+}
+file_state() {  # $1=relative path $2=bytes -> READY|NOT INSTALLED|SIZE MISMATCH
+    local path="$ROOT/$1" actual alt="${3:-}"
+    if [[ -f "$path" ]]; then
+        actual="$(stat -c %s -- "$path" 2>/dev/null)" || { echo "READ ERROR"; return; }
+        if [[ "$actual" == "$2" || ( -n "$alt" && "$actual" == "$alt" ) ]]; then echo "READY"; else echo "SIZE MISMATCH"; fi
+    else
+        echo "NOT INSTALLED"
+    fi
+}
+image_state() {  # $1=3..10 image models, 11 upscaler
+    local st
+    case "$1" in
+        3) for spec in "models/flux1-dev/flux1-dev-Q5_K_S.gguf 8285267232" \
+                       "models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf 3293271232" \
+                       "models/flux1-dev/clip_l.safetensors 246144152" \
+                       "models/flux1-dev/ae.safetensors 335304388"; do
+               st="$(file_state ${spec% *} ${spec##* })"
+               [[ "$st" == READY ]] || { echo "$st"; return; }
+           done; echo "READY";;
+        4) file_state "models/realvisxl-v5/RealVisXL_V5.0_fp16.safetensors" 6938065488;;
+        5) file_state "models/realvisxl-lightning/RealVisXL_V5.0_Lightning_fp16.safetensors" 6938065512;;
+        6) for spec in "models/chroma1-hd/Chroma1-HD-Q8_0.gguf 9735409824" \
+                       "models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf 3293271232" \
+                       "models/flux1-dev/ae.safetensors 335304388"; do
+               st="$(file_state ${spec% *} ${spec##* })"
+               [[ "$st" == READY ]] || { echo "$st"; return; }
+           done; echo "READY";;
+        7) st="$(file_state "models/lustify/lustify-v10-krea-turbo-int8_convrot.safetensors" 14135121080 13148974712)"
+           [[ "$st" == READY ]] || { echo "$st"; return; }
+           for spec in "models/lustify/Qwen3VL-4B-Instruct-Q8_0.gguf 4280406144" \
+                       "models/lustify/wan_2.1_vae.safetensors 253815318"; do
+               st="$(file_state ${spec% *} ${spec##* })"
+               [[ "$st" == READY ]] || { echo "$st"; return; }
+           done; echo "READY";;
+        8) for spec in "models/pixelwave/pixelwave_flux1_schnell_04_Q8_0.gguf 12701058080" \
+                       "models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf 3293271232" \
+                       "models/flux1-dev/clip_l.safetensors 246144152" \
+                       "models/flux1-dev/ae.safetensors 335304388"; do
+               st="$(file_state ${spec% *} ${spec##* })"
+               [[ "$st" == READY ]] || { echo "$st"; return; }
+           done; echo "READY";;
+        9) for spec in "models/bigasp-3/3fph2juh_flux2klein9b.safetensors 18157185168" \
+                       "models/bigasp-3/Qwen3-8B-Q8_0.gguf 8709519168" \
+                       "models/bigasp-3/flux2-vae.safetensors 336211292"; do
+               st="$(file_state ${spec% *} ${spec##* })"
+               [[ "$st" == READY ]] || { echo "$st"; return; }
+           done; echo "READY";;
+        10) file_state "models/cyberrealistic-pony/cyberrealisticPony_v180Coreshift-fp32.safetensors" 13875718752;;
+        11) file_state "models/upscaler/4x-UltraSharp.pth" 66961958;;
+    esac
+}
+password_state() {
+    if [[ ! -f "$LOCALAI_DIR/config/password.json" ]]; then echo "NOT SET"
+    elif grep -q '"enabled": true' "$LOCALAI_DIR/config/password.json" 2>/dev/null; then echo "ON"
+    else echo "OFF"; fi
+}
+change_password() {
+    local rc=0
+    if ((color)); then printf '\033[2J\033[H'; fi
+    python3 "$ROOT/firstrun.py" --password-set || rc=$?
+    printf '\n按回车返回菜单。\n'; read -r _ || true
+    if zh; then message="启动密码：$(status_word "$rc")，当前 $(password_state)。"; else message="Launch password: $(status_word "$rc"), now $(password_state)."; fi
+}
+memory_state() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])) if __import__("os").path.exists(sys.argv[1]) else {}; print("ON" if d.get(sys.argv[2],True) else "OFF")' "$LOCALAI_DIR/config/memory-settings.json" "$1" 2>/dev/null || echo ON; }
+toggle_memory() { python3 "$ROOT/firstrun.py" "$1"; printf '\n按回车返回菜单。\n'; read -r _ || true; message="$2: $(memory_state "$3")"; }
+exclusive_state() {
+    if [[ -f "$LOCALAI_DIR/config/exclusive-state.json" ]]; then echo "ON"; else echo "OFF"; fi
+}
+toggle_exclusive() {
+    local rc=0
+    if ((color)); then printf '\033[2J\033[H'; fi
+    if [[ -f "$LOCALAI_DIR/config/exclusive-state.json" ]]; then
+        python3 "$ROOT/exclusive.py" off || rc=$?
+    else
+        python3 "$ROOT/exclusive.py" on || rc=$?
+    fi
+    printf '\n按回车返回菜单。\n'; read -r _ || true
+    if zh; then message="独占模式：$(status_word "$rc")，当前 $(exclusive_state)。"; else message="Exclusive mode: $(status_word "$rc"), now $(exclusive_state)."; fi
+}
+check_menu() {
+    local i
+    if ((PORTABLE)); then
+        [[ -f "$ROOT/deploy-model.py" && -f "$ROOT/model_admin.py" && -f "$ROOT/config/custom-models.json" && -d "$ROOT/models" ]] || {
+            echo "Missing portable program files" >&2; return 1; }
+        echo "PASS: portable program, deployed-model registry and models folder."
+        return 0
+    fi
+    [[ -x "$ROOT/run-model.sh" && -x "$ROOT/safe-eject.sh" && -f "$ROOT/config/model-manifest.json" ]] || {
+        echo "Missing launch/eject script or manifest" >&2; return 1;
+    }
+    bash -n "$ROOT/run-model.sh" && bash -n "$ROOT/safe-eject.sh" || return 1
+    for i in 0 1 2; do
+        [[ -n "${visible_models[${model_keys[$i]}]:-}" ]] || continue
+        grep -Fq -- "${files[$i]}" "$ROOT/run-model.sh" || return 1
+        grep -Fq -- "${files[$i]}" "$ROOT/config/model-manifest.json" || return 1
+    done
+    echo "PASS: AI volume, launcher, safe-eject and three model paths."
+}
+color=0
+[[ -t 1 && "${TERM:-dumb}" != dumb && -z "${NO_COLOR:-}" ]] && color=1
+style() { if ((color)); then printf '\033[%sm' "$1"; fi; }
+reset() { style 0; }
+line() { printf '+--------------------------------------------------------------------------+\n'; }
+row() { printf '| %-72s |\n' "$1"; }
+render_raw() {
+    local i marker state disk status lock
+    if ((color)); then printf '\033[2J\033[H'; fi
+    style "1;36"; line; row "MENU"; line; reset
+    if ((PORTABLE)); then
+        if ((${#custom_rows[@]})); then status="PORTABLE - ${#custom_rows[@]} deployed model(s)"
+        else status="PORTABLE - no models deployed yet (D to deploy)"; fi
+    elif deployment_ready; then
+        status="VERIFIED"
+        for i in {3..10}; do
+            if [[ "$(image_state "$i")" != READY ]]; then
+                status="PARTIAL - see model states"
+                break
+            fi
+        done
+    else status="PENDING - model launch locked"; fi
+    disk="$(df -h "$ROOT" 2>/dev/null | awk 'END {print $4 " free / " $2 " total"}')"
+    row "Deployment: $status"
+    row "Storage: $disk"
+    if [[ -n "$cpu_menu" ]]; then row "CPU: $cpu_menu"; fi
+    if [[ -n "$cpu_flags_menu" ]]; then row "CPU flags: $cpu_flags_menu"; fi
+    row "Inference: BigMoeOnEdge | API 127.0.0.1:8765 | one model"
+    line
+    if ((PORTABLE)); then
+        if ((${#custom_rows[@]})); then
+            row "DEPLOYED MODELS"
+            for i in "${!custom_rows[@]}"; do
+                IFS=$'\t' read -r custom_id custom_type custom_name custom_state <<< "${custom_rows[$i]}"
+                marker="  "; [[ "$selected" == "$((25+i))" ]] && marker="> "
+                if [[ "$selected" == "$((25+i))" ]]; then style "1;36"; fi
+                row "$marker$((i+1))  ${custom_name:0:48}"
+                reset
+                row "      $custom_type  |  $custom_state"
+            done
+        else
+            row "No models deployed yet - use D to deploy a model"
+        fi
+        line
+    else
+    row "TEXT MODELS (BigMoeOnEdge)"
+    for i in 0 1 2; do
+        [[ -n "${visible_models[${model_keys[$i]}]:-}" ]] || continue
+        marker="  "; [[ "$selected" == "$i" ]] && marker="> "
+        state="$(model_state "$i")"
+        if [[ "$selected" == "$i" ]]; then style "1;36"; fi
+        row "$marker$((i+1))  ${names[$i]}"
+        reset
+        row "      ${details[$i]}  |  $state"
+    done
+    line
+    row "IMAGE MODELS (stable-diffusion.cpp)"
+    img_names=("FLUX.1 dev Q5 (max quality, slow)" "RealVisXL V5 (balanced)" "RealVisXL Lightning (fast)" \
+               "Chroma1-HD Q8_0" "Lustify v10 Krea 2 Turbo INT8" "PixelWave FLUX.1-schnell 04 Q8_0" \
+               "bigASP 3 FLUX.2 Klein 9B" "CyberRealistic Pony v18 CoreShift FP32")
+    img_details=("20 steps | best quality" "28 steps | photoreal main" "6 steps | quick draft" \
+                 "40 steps | Chroma" "8 steps | Krea2" "4 steps | FLUX.1" \
+                 "20 steps | FLUX.2" "30 steps | Pony")
+    for i in {3..10}; do
+        [[ -n "${visible_models[${model_keys[$i]}]:-}" ]] || continue
+        marker="  "; [[ "$selected" == "$i" ]] && marker="> "
+        state="$(image_state "$i")"
+        if [[ "$selected" == "$i" ]]; then style "1;36"; fi
+        row "$marker$((i+1))  ${img_names[$((i-3))]}"
+        reset
+        row "      ${img_details[$((i-3))]}  |  $state"
+    done
+    line
+    row "IMAGE UPSCALER"
+    marker="  "; [[ "$selected" == 11 ]] && marker="> "
+    if [[ "$selected" == 11 ]]; then style "1;36"; fi
+    if [[ -n "${visible_models[upscale]:-}" ]]; then row "${marker}12  Image upscaler 4x-UltraSharp (single / batch)  |  $(image_state 11)"; fi
+    reset
+    line
+    fi
+    for i in 19 24 12 17 18 13 14 22 23 16 20 21 15; do
+        if ((PORTABLE)) && [[ "$i" == 24 ]] && ((${#custom_rows[@]}==0)); then continue; fi
+        marker="  "; [[ "$selected" == "$i" ]] && marker="> "
+        if [[ "$selected" == "$i" ]]; then style "1;36"; fi
+        case "$i" in
+            19) row "${marker}D  Deploy new model";;
+            24) row "${marker}R  Delete model";;
+            17) row "${marker}S  Auto swap (RAM-sized swapfile)  |  $(memory_state auto_swap)";;
+            18) row "${marker}M  mmap (all text/image/upscale models)  |  $(memory_state mmap)";;
+            12) row "${marker}E  Exclusive mode (pause NAS services for AI)  |  $(exclusive_state)";;
+            13) if ((PORTABLE)); then row "${marker}13  Stop inference"; else row "${marker}13  Stop inference and safely unmount AI disk"; fi;;
+            14) row "${marker}14  Stop, unmount and power off Linux / VM";;
+            15) row "${marker}Q  Exit menu";;
+            16) row "${marker}P  Change launch password  |  $(password_state)";;
+            20) row "${marker}I  Import host storage ZIP";;
+            21) row "${marker}X  Export host storage ZIP";;
+            22) row "${marker}F  First-run setup / dependencies";;
+            23) row "${marker}L  Interface Language  |  $(zh && echo Chinese || echo English)";;
+        esac
+        reset
+    done
+    line
+    if ((!PORTABLE)) && ((${#custom_rows[@]})); then
+        row "CUSTOM MODELS"
+        for i in "${!custom_rows[@]}"; do
+            IFS=$'\t' read -r custom_id custom_type custom_name custom_state <<< "${custom_rows[$i]}"
+            marker="  "; [[ "$selected" == "$((25+i))" ]] && marker="> "
+            row "${marker}C$((i+1))  ${custom_name:0:48}"
+            row "      $custom_type  |  $custom_state"
+        done
+        line
+    fi
+    row "UP/DOWN Navigate  ENTER Select  1-14 Quick select  D/R/E/S/M/P/F/L/I/X/Q"
+    line
+    [[ -z "$message" ]] || printf '\n%s\n' "$message"
+}
+render() {
+    render_raw | python3 "$ROOT/zhui.py"
+}
+zh() { [[ -z "${NASAI_ENGLISH:-}" ]] && [[ "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("ui","zh"))' "$LOCALAI_DIR/memory/settings.json" 2>/dev/null)" != en ]]; }
+maybe_prompt_password() {
+    # 从未设置过密码时询问一次（留空=无密码，之后不再问）。
+    if [[ -t 0 && -t 1 && ! -f "$LOCALAI_DIR/config/password.json" ]] && command -v python3 >/dev/null 2>&1; then
+        python3 "$ROOT/firstrun.py" --password-set --first || true
+    fi
+}
+ensure_firstrun() {
+    # 打开菜单前: 校验并按需更新硬件档案, 未通过 (或 UUID 不符) 则完整 firstrun 初始化。
+    [[ -f "$ROOT/firstrun.py" ]] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    if (( ! uuid_mismatch )) && python3 "$ROOT/firstrun.py" --menu-check >/dev/null 2>&1; then
+        maybe_prompt_password
+        return 0
+    fi
+    if (( uuid_mismatch )); then
+        if zh; then printf 'AI 分区 UUID 与记录不一致，正在运行首次部署初始化…\n'; else printf 'AI partition UUID differs from the recorded one; running first-run initialization...\n'; fi
+    else
+        if zh; then printf '首次部署校验未通过，正在运行完整首次部署…\n'; else printf 'First-run check did not pass; running full first-run setup...\n'; fi
+    fi
+    python3 "$ROOT/firstrun.py" || { if zh; then printf '首次部署报告了问题，见上方输出。仍将进入菜单。\n' >&2; else printf 'First-run setup reported problems; see above. Entering menu anyway.\n' >&2; fi; }
+    maybe_prompt_password
+}
+cpu_menu=""
+cpu_flags_menu=""
+if [[ -f "$ROOT/cpu_backend.py" ]]; then
+    cpu_menu="$(python3 -B "$ROOT/cpu_backend.py" --menu 2>/dev/null)" || cpu_menu=""
+    cpu_flags_menu="$(python3 -B "$ROOT/cpu_backend.py" --flags 2>/dev/null)" || cpu_flags_menu=""
+fi
+case "${1:-}" in
+    --check) check_menu; exit $?;;
+    --preview) color=0; render; exit 0;;
+    "") ;;
+    *) if zh; then printf '用法：%s [--check|--preview]\n' "$0" >&2; else printf 'Usage: %s [--check|--preview]\n' "$0" >&2; fi; exit 2;;
+esac
+[[ -t 0 && -t 1 ]] || { if zh; then echo "请在交互式终端运行，或使用 --preview 预览。"; else echo "Run in an interactive terminal, or use --preview."; fi; exit 2; }
+ensure_firstrun
+check_menu >/dev/null || exit 1
+status_word() {  # $1=rc -> 成功 / 失败（退出码 N）
+    if [[ "$1" == 0 ]]; then
+        if zh; then printf '成功'; else printf 'success'; fi
+    else
+        if zh; then printf '失败（退出码 %s）' "$1"; else printf 'failed (exit code %s)' "$1"; fi
+    fi
+}
+launch() {
+    local i="$1" rc=0
+    if ! deployment_ready; then
+        if zh; then message="部署尚未通过校验，请等待模型下载和校验完成。"; else message="Deployment not yet verified. Complete installation before launching."; fi
+        return
+    fi
+    if [[ "$(model_state "$i")" != READY ]]; then
+        if zh; then message="模型缺失、下载未完成或大小不符。"; else message="This model is missing, incomplete or has the wrong file size."; fi
+        return
+    fi
+    if ((color)); then printf '\033[2J\033[H'; fi
+    if zh; then printf '正在启动 %s …\n输入 /back 退出对话。\n\n' "${names[$i]}"; else printf 'Starting %s ...\nPress Ctrl+C to stop inference and return to the menu.\n\n' "${names[$i]}"; fi
+    trap ':' INT
+    if command -v python3 >/dev/null 2>&1; then
+        python3 "$ROOT/chat.py" "${keys[$i]}" || rc=$?
+    else
+        if zh; then printf '对话界面需要 Python 3，请安装 python3 后重试。\n'; else printf 'Python 3 is required for the chat interface. Install python3 and retry.\n'; fi
+        rc=1
+    fi
+    trap - INT
+    if [[ "$rc" == 11 ]]; then eject_disk ""; return; fi
+    if [[ "$rc" == 10 ]]; then exit 0; fi
+    if zh; then message="已返回菜单：$(status_word "$rc")。"; else message="Returned from chat: $(status_word "$rc")."; fi
+    if [[ "$rc" != 0 ]]; then
+        if zh; then printf '\n%s 按回车返回菜单。\n' "$message"; else printf '\n%s Press ENTER to return.\n' "$message"; fi
+        read -r _ || true
+    fi
+}
+launch_image() {
+    local tier="$1" rc=0 idx=5
+    case "$tier" in
+        max) idx=3;; balanced) idx=4;; fast) idx=5;; chroma) idx=6;;
+        lustify) idx=7;; pixelwave) idx=8;; bigasp) idx=9;; pony) idx=10;;
+    esac
+    if [[ "$(image_state "$idx")" != READY ]]; then
+        if zh; then message="图像模型缺失、下载未完成或大小不符。"; else message="This image model is missing, incomplete or has the wrong file size."; fi
+        return
+    fi
+    if [[ ! -f "$ROOT/image_chat.py" ]]; then if zh; then message="缺少 image_chat.py 文件。"; else message="image_chat.py missing"; fi; return; fi
+    if ((color)); then printf '\033[2J\033[H'; fi
+    if zh; then tier_zh=快速档; [[ "$tier" == max ]] && tier_zh=极致档; [[ "$tier" == balanced ]] && tier_zh=均衡档; printf '正在启动图像生成（%s）…\n输入 /back 返回菜单。\n\n' "$tier_zh"; else printf 'Starting image generation %s ...\nType /back to return to the menu.\n\n' "$tier"; fi
+    trap ':' INT
+    rm -f "$LOCALAI_DIR/images/.last-result.json"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 "$ROOT/image_chat.py" "$tier" || rc=$?
+    else
+        if zh; then printf '图像界面需要 Python 3，请安装 python3 后重试。\n'; else printf 'Python 3 is required for the image interface. Install python3 and retry.\n'; fi
+        rc=1
+    fi
+    trap - INT
+    if [[ "$rc" == 10 ]]; then exit 0; fi
+    local result_status="" result_path=""
+    if [[ -f "$LOCALAI_DIR/images/.last-result.json" ]]; then
+        result_status="$(sed -n 's/.*"status": "\([^"]*\)".*/\1/p' "$LOCALAI_DIR/images/.last-result.json")"
+        result_path="$(sed -n 's/.*"path": "\([^"]*\)".*/\1/p' "$LOCALAI_DIR/images/.last-result.json")"
+    fi
+    case "$result_status" in
+        success)
+            if zh; then message="已返回菜单：$(status_word "$rc")。图片：$result_path"; else message="Returned from image chat: $(status_word "$rc"). Image: $result_path"; fi;;
+        failed)
+            if zh; then message="已返回菜单：失败。上次生成失败，日志：$result_path"; else message="Returned from image chat: failed. Last generation failed, log: $result_path"; fi;;
+        cancelled)
+            if zh; then message="已返回菜单：$(status_word "$rc")。上次生成已取消。"; else message="Returned from image chat: $(status_word "$rc"). Last generation cancelled."; fi;;
+        *)
+            if zh; then message="已返回菜单：$(status_word "$rc")。"; else message="Returned from image chat: $(status_word "$rc")."; fi;;
+    esac
+    if [[ "$rc" != 0 ]]; then
+        if zh; then printf '\n%s 按回车返回菜单。\n' "$message"; else printf '\n%s Press ENTER to return.\n' "$message"; fi
+        read -r _ || true
+    fi
+}
+launch_upscale() {
+    local rc=0
+    if [[ "$(image_state 11)" != READY ]]; then
+        if zh; then message="放大模型缺失、下载未完成或大小不符。"; else message="The upscaler model is missing, incomplete or has the wrong file size."; fi
+        return
+    fi
+    if [[ ! -f "$ROOT/upscale_chat.py" ]]; then if zh; then message="缺少 upscale_chat.py 文件。"; else message="upscale_chat.py missing"; fi; return; fi
+    if ((color)); then printf '\033[2J\033[H'; fi
+    if zh; then printf '正在启动图像放大 …\n输入 /back 返回菜单。\n\n'; else printf 'Starting image upscaler ...\nType /back to return to the menu.\n\n'; fi
+    trap ':' INT
+    if command -v python3 >/dev/null 2>&1; then
+        python3 "$ROOT/upscale_chat.py" || rc=$?
+    else
+        if zh; then printf '放大界面需要 Python 3，请安装 python3 后重试。\n'; else printf 'Python 3 is required for the upscaler interface. Install python3 and retry.\n'; fi
+        rc=1
+    fi
+    trap - INT
+    if [[ "$rc" == 10 ]]; then exit 0; fi
+    if zh; then message="已返回菜单：$(status_word "$rc")。"; else message="Returned from upscaler: $(status_word "$rc")."; fi
+    if [[ "$rc" != 0 ]]; then
+        if zh; then printf '\n%s 按回车返回菜单。\n' "$message"; else printf '\n%s Press ENTER to return.\n' "$message"; fi
+        read -r _ || true
+    fi
+}
+eject_disk() {
+    local mode="$1" answer
+    if ((PORTABLE)) && [[ -z "$mode" ]]; then
+        if zh; then message="便携版无分区卸载；退出菜单后可直接拔 U 盘。"; else message="Portable copy: nothing to unmount; exit the menu, then remove the USB drive."; fi
+        return
+    fi
+    if [[ "$mode" == --poweroff ]]; then
+    if zh; then printf '\n卸载后将关闭整个 Linux 主机或虚拟机。输入 yes 确认：'; else printf '\nThis will shut down the ENTIRE Linux host or VM after unmounting. Type yes: '; fi
+    else
+    if zh; then printf '\n停止推理并卸载 AI 分区？输入 yes 确认：'; else printf '\nStop inference and unmount this AI partition? Type yes: '; fi
+    fi
+    read -r answer || { if zh; then message="已取消。"; else message="Cancelled."; fi; return; }
+    if [[ "$answer" != yes ]]; then if zh; then message="已取消。"; else message="Cancelled."; fi; return; fi
+    # Replace this menu process so it holds no script file on the disk.
+    if [[ $EUID -eq 0 ]]; then
+        if [[ -n "$mode" ]]; then exec bash "$ROOT/safe-eject.sh" "$mode"; else exec bash "$ROOT/safe-eject.sh"; fi
+    elif command -v sudo >/dev/null 2>&1; then
+        if [[ -n "$mode" ]]; then exec sudo bash "$ROOT/safe-eject.sh" "$mode"; else exec sudo bash "$ROOT/safe-eject.sh"; fi
+    else
+        if zh; then message="卸载需要 root 或 sudo 权限。"; else message="Root or sudo is required to unmount."; fi
+    fi
+}
+while true; do
+    refresh_custom
+    if ((PORTABLE)); then
+        if ((selected<12)); then selected=19; fi
+        if [[ "$selected" == 24 ]] && ((${#custom_rows[@]}==0)); then selected=19; fi
+    elif ((selected<12)) && [[ -z "${visible_models[${model_keys[$selected]}]:-}" ]]; then selected=19; fi
+    render
+    key=""
+    IFS= read -rsn1 key || exit 0
+    case "$key" in
+        $'\e')
+            seq=""
+            IFS= read -rsn2 -t 0.2 seq || true
+            case "$seq" in
+                '[A'|'OA')
+                    selected=$(((selected+entries-1)%entries))
+                    while { ((selected<12)) && { ((PORTABLE)) || [[ -z "${visible_models[${model_keys[$selected]}]:-}" ]]; }; } || { ((PORTABLE)) && [[ "$selected" == 24 ]] && ((${#custom_rows[@]}==0)); }; do selected=$(((selected+entries-1)%entries)); done;;
+                '[B'|'OB')
+                    selected=$(((selected+1)%entries))
+                    while { ((selected<12)) && { ((PORTABLE)) || [[ -z "${visible_models[${model_keys[$selected]}]:-}" ]]; }; } || { ((PORTABLE)) && [[ "$selected" == 24 ]] && ((${#custom_rows[@]}==0)); }; do selected=$(((selected+1)%entries)); done;;
+            esac
+            continue;;
+        1|2|3|4|5|6|7|8|9)
+            follow=""
+            IFS= read -rsn1 -t 0.4 follow || true
+            if ((PORTABLE)); then
+                n="$key"; [[ "$follow" =~ ^[0-9]$ ]] && n="${key}${follow}"
+                if ((n>=1 && n<=${#custom_rows[@]})); then selected=$((24+n)); else continue; fi
+            elif [[ "$key" == 1 && "$follow" =~ ^[0-4]$ ]]; then
+                selected=$((10+follow-1))
+                ((selected >= 12)) && selected=$((selected+1))
+            elif [[ "$key" == 1 ]]; then selected=0
+            else selected=$((key-1)); fi;;
+        d|D) selected=19;;
+        r|R) selected=24;;
+        e|E) selected=12;;
+        p|P) selected=16;;
+        s|S) selected=17;;
+        m|M) selected=18;;
+        i|I) selected=20;;
+        x|X) selected=21;;
+        f|F) selected=22;;
+        l|L) selected=23;;
+        q|Q) exit 0;;
+        "") ;;
+        *) continue;;
+    esac
+    if ((PORTABLE)) && ((selected<12)); then continue; fi
+    if ((!PORTABLE)) && ((selected<12)) && [[ -z "${visible_models[${model_keys[$selected]}]:-}" ]]; then continue; fi
+    if ((selected>=25)); then
+        IFS=$'\t' read -r custom_id custom_type custom_name custom_state <<< "${custom_rows[$((selected-25))]}"
+        if [[ "$custom_state" != READY ]]; then message="Custom model is not installed or failed verification: $custom_name"; continue; fi
+        trap ':' INT
+        if [[ "$custom_type" == text ]]; then
+            python3 -B "$ROOT/chat.py" "custom:$custom_id" || read -r -p "Press ENTER to return: " _
+        elif [[ "$custom_type" == image ]]; then
+            python3 -B "$ROOT/image_chat.py" "custom:$custom_id" || read -r -p "Press ENTER to return: " _
+        elif [[ "$custom_type" == upscale ]]; then
+            AI_CUSTOM_UPSCALE_ID="$custom_id" python3 -B "$ROOT/upscale_chat.py" || read -r -p "Press ENTER to return: " _
+        else
+            python3 -B "$ROOT/deploy-model.py" --launch "$custom_id" || read -r -p "Press ENTER to return: " _
+        fi
+        trap - INT
+        continue
+    fi
+    case "$selected" in
+        24) language=zh; zh || language=en; python3 -B "$ROOT/model_admin.py" --interactive --lang "$language" || true; read -r -p "Press ENTER to return: " _;;
+        19) language=zh; zh || language=en; python3 -B "$ROOT/deploy-model.py" --lang "$language" || read -r -p "Press ENTER to return: " _;;
+        20|21)
+            action=import; ((selected==21)) && action=export
+            language=zh; zh || language=en
+            python3 -B "$ROOT/local_storage.py" "$action" --lang "$language" || true
+            read -r -p "Press ENTER to return: " _;;
+        0|1|2) launch "$selected";;
+        3) launch_image max;;
+        4) launch_image balanced;;
+        5) launch_image fast;;
+        6) launch_image chroma;;
+        7) launch_image lustify;;
+        8) launch_image pixelwave;;
+        9) launch_image bigasp;;
+        10) launch_image pony;;
+        11) launch_upscale;;
+        12) toggle_exclusive;;
+        13) eject_disk "";;
+        14) eject_disk "--poweroff";;
+        15) exit 0;;
+        16) change_password;;
+        17) toggle_memory --toggle-swap "Auto swap" auto_swap;;
+        18) toggle_memory --toggle-mmap "mmap" mmap;;
+        22) wizard;;
+        23) if zh; then save_language en; else save_language zh; fi;;
+    esac
+done

@@ -1,0 +1,293 @@
+"""Small platform boundary for the original full-screen AI dialogs.
+
+Models and runtime live on AI_ROOT; persistent user data lives on the host.  Windows native
+binaries (including the curses extension) are staged off the WinFsp mount.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import zipfile
+import local_storage as storage
+
+ROOT = Path(os.environ.get("AI_ROOT") or Path(__file__).resolve().parent).resolve()
+WINDOWS = sys.platform == "win32"
+MAC = sys.platform == "darwin"
+
+
+def settings():
+    result = {"mmap": True, "auto_swap": True}
+    for path in (storage.path("config/win-settings.json"), storage.path("config/memory-settings.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for key in result:
+                if isinstance(data.get(key), bool):
+                    result[key] = data[key]
+        except (OSError, ValueError, AttributeError):
+            pass
+    return result
+
+
+def atomic_text(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp-" + os.urandom(8).hex())
+    try:
+        with tmp.open("xb") as stream:
+            stream.write(value.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(str(tmp), str(path))
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def save_setting(key, value):
+    path = storage.path("config/memory-settings.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    data[key] = bool(value)
+    atomic_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def custom_model(ident, kind=None):
+    try:
+        data = json.loads((ROOT / "config/custom-models.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return next((e for e in data if e.get("id") == ident and (kind is None or e.get("type") == kind)), None)
+
+
+def custom_models(kind):
+    try:
+        data = json.loads((ROOT / "config/custom-models.json").read_text(encoding="utf-8"))
+        return [e for e in data if e.get("type") == kind and e.get("add_to_menu", True)]
+    except (OSError, ValueError):
+        return []
+
+
+def _local_runtime():
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ai-win-runtime"
+
+
+def stage_exe(path):
+    path = Path(path)
+    if not WINDOWS:
+        return path
+    try:
+        path.relative_to(ROOT)
+    except ValueError:
+        return path
+    dst_dir = _local_runtime() / path.parent.name
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for src in path.parent.rglob("*"):
+        if src.is_file():
+            dst = dst_dir / src.relative_to(path.parent)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+                shutil.copyfile(str(src), str(dst))
+    return dst_dir / path.name
+
+
+def ensure_curses():
+    if not WINDOWS:
+        return
+    tag = "cp%d%d" % sys.version_info[:2]
+    target = _local_runtime() / ("python-" + tag)
+    target.mkdir(parents=True, exist_ok=True)
+    for pattern, marker in (("windows_curses-*-%s-%s-win_amd64.whl", "_curses*.pyd"),
+                            ("zstandard-*-%s-%s-win_amd64.whl", "zstandard")):
+        if any(target.glob(marker)):
+            continue
+        wheels = list((ROOT / "runtime/python-win-wheels").glob(pattern % (tag, tag)))
+        if not wheels:
+            if "curses" in pattern:
+                raise RuntimeError("Windows curses wheel missing for Python %s; run firstrun-win.py --download-deps" % tag)
+            continue
+        with zipfile.ZipFile(str(wheels[0])) as wheel:
+            wheel.extractall(str(target))
+    sys.path.insert(0, str(target))
+
+
+def _find_binary(env, paths):
+    if os.environ.get(env):
+        return Path(os.environ[env]).expanduser()
+    return next((p for p in paths if p.is_file()), paths[0])
+
+
+def text_binary(dry_run=False):
+    if WINDOWS:
+        p = _find_binary("AI_TEXT_ENGINE", [ROOT / "runtime/llama-win/llama-server.exe"])
+    elif MAC:
+        p = _find_binary("AI_TEXT_ENGINE", [Path.home() / "Documents/llama-cpp-mac/build/bin/llama-server", ROOT / "runtime/llama-mac/llama-server"])
+    else:
+        p = ROOT / "runtime/bmoe-cli-v0.56.0-linux-x86_64/bmoe-server"
+    return p if dry_run else stage_exe(p)
+
+
+def translate_binary(dry_run=False):
+    if WINDOWS:
+        p = _find_binary("AI_LLAMA_CLI", [ROOT / "runtime/llama-win/llama-cli.exe"])
+    elif MAC:
+        p = _find_binary("AI_LLAMA_CLI", [Path.home() / "Documents/llama-cpp-mac/build/bin/llama-cli", ROOT / "runtime/llama-mac/llama-cli"])
+    else:
+        p = ROOT / "runtime/llama/llama-cli"
+    return p if dry_run else stage_exe(p)
+
+
+def sd_binary(dry_run=False):
+    if WINDOWS:
+        p = _find_binary("AI_SD_CLI", [ROOT / "runtime/sd-cpp-win/sd-cli.exe"])
+    elif MAC:
+        p = _find_binary("AI_SD_CLI", [Path.home() / "Documents/sd-cpp-mac/build/bin/sd-cli", ROOT / "runtime/sd-cpp-mac/sd-cli"])
+    else:
+        p = ROOT / "runtime/sd-cpp/sd-cli"
+    return p if dry_run else stage_exe(p)
+
+
+TEXT_FILES = {
+    "fast": "qwen36-35b/Qwen3.6-35B-A3B-Uncensored-xCloud-Q4_K_M.gguf",
+    "balanced": "qwen38-flash-next/Qwen3.8-Flash-Next-Uncensored.Q3_K_M.gguf",
+    "max": "qwen35-397b/Qwen3.5-397B-A17B-Opus-4.6-Reasoning-Uncensored-Q3_K_M.gguf",
+}
+
+
+def text_command(key, context=16384, dry_run=False):
+    if key.startswith("custom:"):
+        entry = custom_model(key[7:], "text")
+        if entry is None:
+            raise ValueError("Custom text model not found: " + key)
+        model = Path(entry["path"])
+        if not model.is_absolute():
+            model = ROOT / model
+    else:
+        model = ROOT / "models" / TEXT_FILES[key]
+    if sys.platform == "linux":
+        return [str(ROOT / "run-model.sh"), key, "--ctx-size", str(context)]
+    cmd = [str(text_binary(dry_run)), "-m", str(model), "--ctx-size", str(context),
+           "--host", "127.0.0.1", "--port", "8765"]
+    if WINDOWS:
+        cmd += ["--load-mode", "mmap" if settings()["mmap"] else "none"]
+    else:
+        cmd += ["--mmap" if settings()["mmap"] else "--no-mmap"]
+    return cmd
+
+
+def image_command(tier, prompt, w, h, steps):
+    if tier.startswith("custom:"):
+        return [sys.executable, "-u", str(ROOT / "deploy-model.py"), "--launch", tier[7:], "--prompt", prompt]
+    if WINDOWS or MAC:
+        return [sys.executable, "-u", str(ROOT / "portable_image_runner.py"), tier, prompt, str(w), str(h), str(steps)]
+    return ["bash", str(ROOT / "run-image.sh"), tier, prompt, str(w), str(h), str(steps)]
+
+
+def upscale_command(src, out, factor):
+    if WINDOWS or MAC:
+        return [sys.executable, "-u", str(ROOT / "portable_image_runner.py"), "upscale", str(src), str(out), str(factor)]
+    return ["bash", str(ROOT / "run-image.sh"), "upscale", str(src), str(out), str(factor)]
+
+
+def popen_session_kwargs():
+    return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+
+
+def terminate_group(proc):
+    if proc.poll() is not None:
+        return
+    if WINDOWS:
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+def chafa_binary():
+    if os.environ.get("AI_CHAFA"):
+        return Path(os.environ["AI_CHAFA"])
+    if WINDOWS:
+        return stage_exe(Path(shutil.which("chafa.exe") or ROOT / "runtime/chafa-win/chafa.exe"))
+    if MAC:
+        return Path(shutil.which("chafa") or ROOT / "runtime/chafa-mac/chafa")
+    return ROOT / "runtime/chafa/chafa"
+
+
+def wait_key():
+    if WINDOWS:
+        import msvcrt
+        msvcrt.getwch()
+    else:
+        import termios, tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            sys.stdin.read(1)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+RENDER_ONLY = False
+
+
+class PreviewScreen:
+    """A small curses window substitute used only to capture a real render()."""
+    def __init__(self, rows=30, cols=112):
+        self.rows, self.cols = rows, cols
+        self.erase()
+
+    def getmaxyx(self):
+        return self.rows, self.cols
+
+    def erase(self):
+        self.cells = [[" "] * self.cols for _ in range(self.rows)]
+
+    clear = erase
+
+    def addstr(self, y, x, value, attr=0):
+        for ch in str(value):
+            if 0 <= y < self.rows and 0 <= x < self.cols:
+                self.cells[y][x] = ch
+                if __import__("unicodedata").east_asian_width(ch) in ("W", "F") and x + 1 < self.cols:
+                    self.cells[y][x + 1] = None
+            x += 2 if __import__("unicodedata").east_asian_width(ch) in ("W", "F") else 1
+
+    def keypad(self, value):
+        pass
+
+    def timeout(self, value):
+        pass
+
+    def move(self, y, x):
+        pass
+
+    def refresh(self):
+        pass
+
+    def frame(self):
+        return "\n".join("".join(ch or "" for ch in row).rstrip() for row in self.cells)
+
+
+def render_preview(factory):
+    import curses
+    global RENDER_ONLY
+    old_color, old_cursor = curses.has_colors, curses.curs_set
+    curses.has_colors = lambda: False
+    curses.curs_set = lambda _n: None
+    RENDER_ONLY = True
+    try:
+        screen = PreviewScreen()
+        app = factory(screen)
+        app.render()
+        print(screen.frame())
+        return 0
+    finally:
+        RENDER_ONLY = False
+        curses.has_colors, curses.curs_set = old_color, old_cursor
