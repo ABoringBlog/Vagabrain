@@ -10,7 +10,7 @@
 图标由本机部署的模型生成：RealVisXL Lightning（快速档，2026-12-16 圆圈测试图 `circle2.png`），后处理为白底、只保留黑色和粉色线条。
 Icon generated locally with RealVisXL Lightning (fast tier, 2026-12-16 circle test image `circle2.png`), post-processed to a white background keeping only black and pink lines.
 
-[English](#english) · [中文](#中文) · [License: MIT](LICENSE)
+[English](#english) · [中文](#中文) · [License: PolyForm Noncommercial 1.0.0](LICENSE)
 
 ---
 
@@ -81,7 +81,7 @@ U 盘盘符 / 路径变化导致桌面快捷方式失效时，重跑 firstrun �
 
 ### 许可证
 
-本项目以 [MIT License](LICENSE) 发布。
+本项目以 [PolyForm Noncommercial 1.0.0](LICENSE) 发布。超出许可证允许用途的商业使用须另行取得版权方授权。
 
 ---
 
@@ -152,4 +152,4 @@ Dialogs are full-screen command-line UIs with commands, Tab completion, history,
 
 ### License
 
-Released under the [MIT License](LICENSE).
+Released under the [PolyForm Noncommercial 1.0.0](LICENSE). Commercial use outside the permitted purposes requires separate permission from the copyright holder.
