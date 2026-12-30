@@ -141,6 +141,17 @@ def translate_binary(dry_run=False):
     return p if dry_run else stage_exe(p)
 
 
+def llama_server_binary(dry_run=False):
+    """llama-server for the resident instruction compiler (mmap, no mlock)."""
+    if WINDOWS:
+        p = _find_binary("AI_LLAMA_SERVER", [ROOT / "runtime/llama-win/llama-server.exe"])
+    elif MAC:
+        p = _find_binary("AI_LLAMA_SERVER", [Path.home() / "Documents/llama-cpp-mac/build/bin/llama-server", ROOT / "runtime/llama-mac/llama-server"])
+    else:
+        p = _find_binary("AI_LLAMA_SERVER", [ROOT / "runtime/llama/llama-server"])
+    return p if dry_run else stage_exe(p)
+
+
 def sd_binary(dry_run=False):
     if WINDOWS:
         p = _find_binary("AI_SD_CLI", [ROOT / "runtime/sd-cpp-win/sd-cli.exe"])
@@ -148,6 +159,20 @@ def sd_binary(dry_run=False):
         p = _find_binary("AI_SD_CLI", [Path.home() / "Documents/sd-cpp-mac/build/bin/sd-cli", ROOT / "runtime/sd-cpp-mac/sd-cli"])
     else:
         p = ROOT / "runtime/sd-cpp/sd-cli"
+    return p if dry_run else stage_exe(p)
+
+
+def sd_server_binary(dry_run=False):
+    """Resident sd-server beside sd-cli (same runtime dir/DLLs)."""
+    if WINDOWS:
+        p = _find_binary("AI_SD_SERVER",
+                         [ROOT / "runtime/sd-cpp-win/sd-server.exe"])
+    elif MAC:
+        p = _find_binary("AI_SD_SERVER",
+                         [Path.home() / "Documents/sd-cpp-mac/build/bin/sd-server",
+                          ROOT / "runtime/sd-cpp-mac/sd-server"])
+    else:
+        p = ROOT / "runtime/sd-cpp/sd-server"
     return p if dry_run else stage_exe(p)
 
 

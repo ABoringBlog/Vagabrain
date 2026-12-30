@@ -6,6 +6,14 @@ import local_storage as storage
 port.ensure_curses()
 import curses
 import zhui as ui
+import file_input
+import ui_text
+import skills as skillmod
+try:
+    import instruction_compiler as compiler
+    import compiler_ux
+except ImportError:
+    compiler=None;compiler_ux=None
 import nasai as na
 import json
 import os
@@ -163,14 +171,7 @@ def clip(s,n):
     return "".join(out)
 
 def wrapped(text,n):
-    for line in clean(text).split("\n"):
-        buf=[]; used=0
-        for c in line:
-            w=char_width(c)
-            if buf and used+w>n:
-                yield "".join(buf); buf=[]; used=0
-            buf.append(c); used+=w
-        yield "".join(buf)
+    return ui_text.wrap_text(clean(text),n)
 
 class Engine:
     def __init__(self,key,context=CONTEXT_DEFAULT):
@@ -256,6 +257,7 @@ class App:
         self.state="PREVIEW" if preview else "OFFLINE"
         self.message="Type a message, or /help."
         self.buf="";self.cursor=0;self.scroll=0;self.popup=None
+        self.pending_compiled=None;self.editing_compiled=None;self.compile_queue=queue.Queue()
         self.hist_items=[];self.hist_pick=0;self.hist_scroll=0;self.hist_mode="view"
         self.pick=KEYS.index(key);self.switch_from=None;self.exit_code=None
         self.last_poll=0
@@ -294,7 +296,7 @@ class App:
         self.transcript.append(("SYSTEM",msg));self.message=msg;self.scroll=0
     def put(self,y,x,text,attr=0,limit=None):
         h,w=self.s.getmaxyx()
-        if self.popup and limit is not None or y in (0,1,2,h-4):text=self.tr(text)
+        if self.popup and limit is not None or y in (0,1,2) or y>=h-7:text=self.tr(text)
         if 0<=y<h and 0<=x<w-1:
             try:self.s.addstr(y,x,clip(text,min(w-x-1,limit if limit is not None else w)),attr)
             except curses.error:pass
@@ -307,7 +309,7 @@ class App:
         ctx=str(self.actual_context or self.context)
         if self.actual_context and self.actual_context!=self.context:ctx+="/"+str(self.context)
         status=self.state+" | Think: "+effort_label(self.think)+" | Ctx: "+ctx
-        self.put(1,1,self.name()+"  |  "+status,self.accent)
+        self.put(1,1,ui_text.fit_segments([self.name(),self.state,"Think: "+effort_label(self.think),"Ctx: "+ctx],w-2,sep="  |  "),self.accent)
         if self.monitor:
             self.put(2,1,self.meter.read()+" | "+("%.1f tok/s"%self.speed if self.speed is not None else "tok/s N/A")+" | used "+str(self.used if self.used is not None else "N/A"))
         else:self.put(2,1,"-"*(w-3))
@@ -319,12 +321,13 @@ class App:
             if self.reason:
                 for line in wrapped(self.tr("REASONING")+" > "+self.reason,w-4):lines.append((line,curses.A_DIM))
             for line in wrapped("AI > "+(self.answer or self.tr("Generating...")),w-4):lines.append((line,0))
-        room=h-7
+        msg_lines=ui_text.message_lines(self.tr(self.message),w)
+        room=max(1,h-6-len(msg_lines))
         self.scroll=min(self.scroll,max(0,len(lines)-room))
         end=max(0,len(lines)-self.scroll)
         visible=lines[max(0,end-room):end]
         for i,(line,attr) in enumerate(visible):self.put(3+i,1,line,attr)
-        self.put(h-4,1,self.message,curses.A_DIM)
+        for i,line in enumerate(msg_lines):self.put(h-3-len(msg_lines)+i,1,line,curses.A_DIM)
         self.put(h-3,1,"-"*(w-3))
         prefix=self.tr("YOU")+" > "
         self.put(h-2,1,prefix,self.accent)
@@ -333,7 +336,7 @@ class App:
         while width(self.buf[start:self.cursor])>=available and start<self.cursor:start+=1
         shown=clip(self.buf[start:],available)
         self.put(h-2,1+width(prefix),shown)
-        self.put(h-1,1,"/new  /settings  /mode  /think  /history  /clear  /back  /help",curses.A_DIM)
+        self.put(h-1,1,"/new  /settings  /mode  /think  /skills  /history  /clear  /back  /help" if w>=72 else "/new  /mode  /skills  /history  /back  /help",curses.A_DIM)
         cy,cx=h-2,min(w-2,1+width(prefix)+width(self.buf[start:self.cursor]))
         if self.popup:
             self.draw_popup(h,w)
@@ -420,7 +423,7 @@ class App:
             for i in range(start,min(len(self.hist_items),start+room)):
                 mark="> " if i==self.hist_pick else "  "
                 attr=curses.A_REVERSE|curses.A_BOLD if i==self.hist_pick else 0
-                self.put(top+2+i-start,left+2,(mark+self.history_title(self.hist_items[i])).ljust(ww-4),attr,ww-4)
+                self.put(top+2+i-start,left+2,ui_text.pad(ui_text.clip_ellipsis(mark+self.history_title(self.hist_items[i]),ww-4),ww-4),attr,ww-4)
             self.put(top+hh-2,left+2,"↑↓ 选择  回车/r 继续对话  Esc 返回" if self.hist_mode=="resume" else "↑↓ 选择  回车查看内容  r 继续对话  Esc 返回",0,ww-4)
             self.put(top+hh-1,left,"+"+"-"*(ww-2)+"+")
         else:
@@ -484,7 +487,7 @@ class App:
                 mark="> " if i==self.pick else "  "
                 current=" [CURRENT]" if key==self.key else ""
                 attr=curses.A_REVERSE|curses.A_BOLD if i==self.pick else 0
-                self.put(top+2+i,left+2,(mark+str(i+1)+" "+self.name(key)+current).ljust(ww-4),attr,ww-4)
+                self.put(top+2+i,left+2,ui_text.pad(ui_text.clip_ellipsis(mark+str(i+1)+" "+self.name(key)+current,ww-4),ww-4),attr,ww-4)
             self.put(top+6,left+2,"UP/DOWN  ENTER Switch  ESC Cancel",0,ww-4)
             self.put(top+7,left+2,"History is preserved. Old model stops first.",0,ww-4)
             self.put(top+8,left,"+"+"-"*(ww-2)+"+")
@@ -498,7 +501,7 @@ class App:
                 current=" [CURRENT]" if key==self.think else ""
                 attr=curses.A_REVERSE|curses.A_BOLD if i==self.effort_pick else 0
                 label=mark+str(i+1)+" "+effort_label(key)+" | "+effort_budget_label(key)+current
-                self.put(top+2+i,left+2,label.ljust(ww-4),attr,ww-4)
+                self.put(top+2+i,left+2,ui_text.pad(ui_text.clip_ellipsis(label,ww-4),ww-4),attr,ww-4)
             self.put(top+8,left+2,"UP/DOWN  ENTER Select  ESC Cancel",0,ww-4)
             self.put(top+9,left+2,"Next replies; limited by remaining context.",0,ww-4)
             self.put(top+10,left,"+"+"-"*(ww-2)+"+")
@@ -513,7 +516,7 @@ class App:
                 default=" [DEFAULT]" if n==CONTEXT_DEFAULT else ""
                 attr=curses.A_REVERSE|curses.A_BOLD if i==self.context_pick else 0
                 label=mark+str(i+1)+" "+format(n,",")+" tokens ("+str(n//1024)+"K)"+default+current
-                self.put(top+2+i,left+2,label.ljust(ww-4),attr,ww-4)
+                self.put(top+2+i,left+2,ui_text.pad(ui_text.clip_ellipsis(label,ww-4),ww-4),attr,ww-4)
             self.put(top+7,left+2,"UP/DOWN  ENTER Apply  ESC Cancel",0,ww-4)
             self.put(top+8,left+2,"Reloads the current model; keeps chat history.",0,ww-4)
             self.put(top+9,left+2,"Larger context may require more RAM.",0,ww-4)
@@ -608,7 +611,7 @@ class App:
         if task=="chat" and self.cfg["recall"]=="on":
             for word in na.re.findall(r"[\w]{3,}",prompt)[:4]:
                 extra.extend(t for _,t in self.lib.search(word,self.session["id"],2))
-        payload=dict(reply=self.cfg["reply"],summary_lang=self.cfg["summary"],url=self.engine.url,model=self.engine.model,think=self.think,task=task,session=self.session,
+        payload=dict(skill_system=getattr(self,"skill_system",""),reply=self.cfg["reply"],summary_lang=self.cfg["summary"],url=self.engine.url,model=self.engine.model,think=self.think,task=task,session=self.session,
                      prompt=prompt,params=self.cfg["params"],strategy=self.cfg["strategy"],extra="\n".join(dict.fromkeys(extra))[:1200])
         self.task=task;self.after=after;self.worker=Worker(payload);self.state="GENERATING"
         self.message=task+" running | /cancel to stop"
@@ -621,8 +624,63 @@ class App:
         if self.state not in ("READY","PREVIEW") or self.worker:
             self.message="Wait for model or /cancel first.";return
         self.last_budget=None;self.speed=None
+        used=sum(file_input.estimate_tokens(m.get("content","")) for m in self.history)
+        prompt,notes=file_input.expand_file_refs(prompt,self.context,used,lang=self.cfg["ui"])
+        for n in notes:self.note(n)
+        matched=skillmod.resolve(prompt,getattr(self,"explicit_skill",None))
+        self.explicit_skill=None
+        self.skill_system=skillmod.compose_system(matched)
+        if matched:self.note(("Skills: "+", ".join(x["name"] for x in matched)))
+        if matched and compiler is not None and compiler_ux is not None and compiler.load_settings()["enabled"]:
+            notice=compiler_ux.compiling_notice(matched[0]["name"],lang=self.cfg["ui"],available=compiler.model_available())
+            self.note(notice);self.message=notice
+            self.transcript.append(("YOU",prompt));self.scroll=0
+            threading.Thread(target=self._compile_worker,args=(prompt,matched),daemon=True).start()
+            return
+        self._send(prompt)
+    def _compile_worker(self,prompt,matched):
+        try:
+            compiled=compiler.compile_instruction("text",prompt,matched[0])
+            text=compiled.get("instruction") or prompt
+            # Chinese translation is preview-only; y sends English alone.
+            translation=compiler.translate_preview(text) if text!=prompt else None
+            self.compile_queue.put((prompt,text,compiler.describe(compiled,lang=self.cfg["ui"]),translation,False))
+        except Exception as exc:
+            self.compile_queue.put((prompt,prompt,"编译失败：%s。将用原文继续。"%exc,None,False))
+    def _edited_preview_worker(self,pend,edited):
+        translation=compiler.translate_preview(edited) if compiler is not None else None
+        self.compile_queue.put((pend["original"],edited,"",translation,True))
+    def check_compile(self):
+        try:item=self.compile_queue.get_nowait()
+        except queue.Empty:return
+        original,compiled,note=item[:3]
+        translation=item[3] if len(item)>3 else None
+        edited=bool(item[4]) if len(item)>4 else False
+        if note:self.note(note)
+        if (compiler.load_settings()["preview"] or edited) and (compiled!=original or edited):
+            self.pending_compiled={"original":original,"prompt":compiled,"translation":translation}
+            self.note(compiler_ux.preview_notice(compiled,lang=self.cfg["ui"],translation=translation,edited=edited))
+            self.message="重编预览：y 生成 | n 原指令 | c 修改" if self.cfg["ui"]=="zh" else "Rewrite preview: y send | n original | c edit"
+            return
+        self._send(compiled,already_shown=original)
+    def compiled_choice(self,choice):
+        pend=self.pending_compiled
+        if not pend:return False
+        action,prompt,_neg=compiler_ux.resolve(choice,pend["original"],pend["prompt"])
+        if action=="invalid":
+            self.message="重编预览：y 生成 | n 原指令 | c 修改";return True
+        self.pending_compiled=None
+        if action=="edit":
+            self.editing_compiled=pend;self.buf=prompt;self.cursor=len(prompt)
+            self.note(compiler_ux.edit_notice(lang=self.cfg["ui"]))
+            self.message="修改后按 Enter 显示修改后预览（英文+中文翻译），再选 y/n/c" if self.cfg["ui"]=="zh" else "Edit, then Enter previews again (English + Chinese), then y/n/c"
+            return True
+        if choice=="n":self.note("不接受重编，使用原指令。" if self.cfg["ui"]=="zh" else "Rewrite rejected; original used.")
+        self._send(prompt,already_shown=pend["original"]);return True
+    def _send(self,prompt,already_shown=None):
         if not self.preview:self.dispatch("chat",prompt)
-        self.transcript.append(("YOU",prompt));self.pending=prompt;self.answer="";self.reason="";self.scroll=0
+        if already_shown is None:self.transcript.append(("YOU",prompt))
+        self.pending=prompt;self.answer="";self.reason="";self.scroll=0
         if self.preview:
             self.transcript.append(("AI [DEMO]",("已收到："+prompt+"\n模拟回答，未运行真实模型。" if self.cfg["ui"]=="zh" else "Message received: "+prompt+"\nSimulated reply; no model is running.")))
             self.pending=None;self.record(prompt,dict(role="assistant",content="[Demo reply]"))
@@ -737,7 +795,7 @@ class App:
             self.monitor=not self.monitor
             self.note("Monitor "+("ON" if self.monitor else "OFF")+" | "+self.cpu_status());return
         if op=="/help":
-            self.note("/settings  /settings preset precise|translation|creative|default  /settings strategy auto|sliding|strict  /settings recall on|off (default off)\n/mode /think /context /status /performance /benchmark /system [text|-] /retry /continue /cancel\n/save /history [query] 历史列表（回车看详情 r 继续） /resume [query] 选择历史对话继续 /load [id] /memory [query] /compress /export md|txt|json|zst\n/new 开始新对话（清空上下文，历史保留） /clear New chat | /stop Unload | /back Menu | /quit Exit | /eject Unmount AI | PgUp/PgDn scroll");return
+            self.note("/settings  /settings preset precise|translation|creative|default  /settings strategy auto|sliding|strict  /settings recall on|off (default off)\n/mode /think /context /status /performance /benchmark /system [text|-] /retry /continue /cancel\n/save /history [query] 历史列表（回车看详情 r 继续） /resume [query] 选择历史对话继续 /load [id] /memory [query] /compress /export md|txt|json|zst\n@文件路径 内联文件内容（可多文件/带引号） /skills 列表 /技能名 [消息] 调用 skill（关键词自动匹配） /new 开始新对话（清空上下文，历史保留） /clear New chat | /stop Unload | /back Menu | /quit Exit | /eject Unmount AI | PgUp/PgDn scroll");return
         if op in ("/back","/quit","/stop","/clear","/new","/load","/eject"):
             if op=="/eject" and self.preview:self.note("Preview: eject disabled");return
             if op=="/load":arg=self.lib.load(arg)["id"]
@@ -745,6 +803,13 @@ class App:
         if op=="/system":
             if arg:self.session["system"]="" if arg=="-" else arg;self.save()
             self.note("System: "+(self.session["system"] or "(none)"));return
+        if op=="/skills":
+            allsk=skillmod.load_skills();dis=skillmod.load_disabled()
+            if not allsk:self.note("没有 skills。" if self.cfg["ui"]=="zh" else "No skills.")
+            else:self.note("\n".join(skillmod._label(allsk[n],dis,self.cfg["ui"]) for n in sorted(allsk))+
+                ("\n用法：/技能名 [消息] 显式调用；关键词自动匹配；菜单 K 管理启用/禁用。" if self.cfg["ui"]=="zh"
+                 else "\nUse /<skill> [message]; keywords auto-match; menu K manages on/off."))
+            return
         if op=="/save":self.save();self.note(self.session["id"]+" "+(self.saved if self.history else "empty"));return
         if op=="/history":
             self.open_history(arg);return
@@ -806,6 +871,10 @@ class App:
             if arg in EFFORTS:self.set_effort(arg)
             else:self.message="Use /think to select Instant, Low, Medium, High, Extra High or Unlimited."
         elif text=="/cancel":self.cancel()
+        elif op[1:] in skillmod.enabled_skills():
+            self.explicit_skill=op[1:]
+            if arg:self.begin(arg)
+            else:self.message=(compiler_ux.skill_selected_notice(op[1:],lang=self.cfg["ui"],available=compiler.model_available()) if compiler is not None and compiler_ux is not None else "Skill armed: %s"%op[1:])
         else:self.message="Unknown command. Type /help."
     def keypress(self,k):
         if self.history_keypress(k):return
@@ -845,9 +914,21 @@ class App:
             elif k in ("\n","\r",curses.KEY_ENTER):self.switch(KEYS[self.pick])
             elif k=="\x1b":self.popup=None;self.message="Switch cancelled."
             return
+        if self.pending_compiled and not self.buf and isinstance(k,str) and k.lower() in ("y","n","c"):
+            self.compiled_choice(k.lower());return
         if k in ("\n","\r",curses.KEY_ENTER):
             text=self.buf.strip();self.buf="";self.cursor=0
-            if text.startswith(("/","／")):self.command("/"+text[1:])
+            if self.editing_compiled is not None:
+                pend,self.editing_compiled=self.editing_compiled,None
+                if text:
+                    # Edited text previews again (English + Chinese) with
+                    # y/n/c; nothing is sent until y.
+                    self.message="正在翻译修改后预览…" if self.cfg["ui"]=="zh" else "Translating edited preview…"
+                    threading.Thread(target=self._edited_preview_worker,args=(pend,text),daemon=True).start()
+                else:self.message="修改内容为空，已取消。"
+            elif self.pending_compiled and compiler_ux is not None and compiler_ux.parse_choice(text):
+                self.compiled_choice(compiler_ux.parse_choice(text))
+            elif text.startswith(("/","／")):self.command("/"+text[1:])
             elif text:self.begin(text)
         elif k in (curses.KEY_BACKSPACE,"\x7f","\b"):
             if self.cursor:self.buf=self.buf[:self.cursor-1]+self.buf[self.cursor:];self.cursor-=1
@@ -879,7 +960,7 @@ class App:
         try:
             while self.exit_code is None:
                 try:
-                    self.check_engine();self.check_worker()
+                    self.check_engine();self.check_worker();self.check_compile()
                     if self.exit_code is not None:break
                     self.render();self.keypress(self.read_key())
                 except curses.error:pass

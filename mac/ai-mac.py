@@ -48,11 +48,23 @@ def key():
 def act(sel):
     if sel == 1000:
         return menu.admin.interactive(menu.lang())
-    if sel >= 25:
+    if sel == 1001:
+        import instruction_compiler
+        instruction_compiler.interactive(menu.lang())
+        return 0
+    if sel == 1002:
+        import desktop_agent
+        desktop_agent.interactive(menu.lang())
+        return 0
+    if sel == 26:
+        import skills as skillmod
+        skillmod.interactive(menu.lang())
+        return 0
+    if sel >= 27:
         rows = menu.custom_rows()
-        if sel - 25 >= len(rows):
+        if sel - 27 >= len(rows):
             return 2
-        ident, kind, name, state = rows[sel - 25]
+        ident, kind, name, state = rows[sel - 27]
         if state != "READY":
             print("Model unavailable:", name)
             input("Enter...")
@@ -63,6 +75,8 @@ def act(sel):
             return run(ROOT / "image_chat.py", "custom:" + ident)
         if kind == "upscale":
             return run(ROOT / "upscale_chat.py", env=dict(os.environ, AI_CUSTOM_UPSCALE_ID=ident))
+        if kind == "video":
+            return run(ROOT / "deploy-model.py", "--launch", ident)
         return 2
     if sel == 23: return storage.interactive("import", menu.lang())
     if sel == 24: return storage.interactive("export", menu.lang())
@@ -90,6 +104,10 @@ def act(sel):
     if sel == 18:
         port.save_setting("mmap", not port.settings()["mmap"])
         return 0
+    if sel == 25:
+        menu.memory_cap.interactive_choose(menu.lang())
+        input("Enter...")
+        return 0
     if sel == 13:
         print("No inference is running from the menu." if menu.PORTABLE else "Stop dialogs, then unmount the AI volume in OmniMount when ready.")
         input("Enter...")
@@ -108,7 +126,7 @@ def act(sel):
 
 def main():
     if "--preview" in sys.argv:
-        menu.render(25 if (menu.PORTABLE and menu.custom_rows()) else 21 if menu.PORTABLE else 0)
+        menu.render(27 if (menu.PORTABLE and menu.custom_rows()) else 21 if menu.PORTABLE else 0)
         return 0
     if "--dry-run-launch" in sys.argv:
         return menu.main()
@@ -121,25 +139,25 @@ def main():
         done = False
     if not done:
         run(FIRST, "--wizard")
-    order = menu.visible_indices() + list(range(25, 25 + len(menu.custom_rows()))) + [21] + ([1000] if (menu.custom_rows() or not menu.PORTABLE) else []) + [12, 17, 18, 13, 19, 20, 16, 23, 24, 15]
+    order = menu.visible_indices() + list(range(27, 27 + len(menu.custom_rows()))) + [21] + ([1000] if (menu.custom_rows() or not menu.PORTABLE) else []) + [12, 17, 18, 25, 26, 1001, 1002, 13, 19, 20, 16, 23, 24, 15]
     pos = 0
     while True:
-        order = menu.visible_indices() + list(range(25, 25 + len(menu.custom_rows()))) + [21] + ([1000] if (menu.custom_rows() or not menu.PORTABLE) else []) + [12, 17, 18, 13, 19, 20, 16, 23, 24, 15]
+        order = menu.visible_indices() + list(range(27, 27 + len(menu.custom_rows()))) + [21] + ([1000] if (menu.custom_rows() or not menu.PORTABLE) else []) + [12, 17, 18, 25, 26, 1001, 1002, 13, 19, 20, 16, 23, 24, 15]
         pos = min(pos, len(order) - 1)
         menu.render(order[pos])
         pressed = key()
         if pressed == "up": pos = (pos - 1) % len(order)
         elif pressed == "down": pos = (pos + 1) % len(order)
         elif pressed.lower() == "q": return 0
-        elif pressed.lower() in "dresmpflix" and len(pressed) == 1:
-            act({"d": 21, "r": 1000, "e": 12, "s": 17, "m": 18, "p": 16, "f": 19, "l": 20, "i": 23, "x": 24}[pressed.lower()])
+        elif pressed.lower() in "dresmgkcapflix" and len(pressed) == 1:
+            act({"d": 21, "r": 1000, "e": 12, "s": 17, "m": 18, "g": 25, "k": 26, "c": 1001, "a": 1002, "p": 16, "f": 19, "l": 20, "i": 23, "x": 24}[pressed.lower()])
         elif pressed == "enter":
             if order[pos] == 15: return 0
             act(order[pos])
         elif pressed.startswith("num") or pressed.isdigit():
             n = int(pressed[3:] if pressed.startswith("num") else pressed)
             if menu.PORTABLE:
-                if 1 <= n <= len(menu.custom_rows()): act(25 + n - 1)
+                if 1 <= n <= len(menu.custom_rows()): act(27 + n - 1)
             elif 1 <= n <= 12: act(n - 1)
             elif n in (13, 14): act(13)
 

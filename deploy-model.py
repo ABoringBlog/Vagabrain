@@ -23,14 +23,16 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent
 import local_storage as storage
 import model_admin as admin
+import ui_text
 REGISTRY = ROOT / "config/custom-models.json"
-TYPES = ("text", "image", "upscale", "other")
+TYPES = ("text", "image", "upscale", "video", "other")
 IMAGE_SIZES = {"fast": 768, "balanced": 1024, "max": 1280}
 IMAGE_STEPS = {"fast": 8, "balanced": 20, "max": 30}
 LANG = 'en'
 WORDS = {
-    'Local file, URL, or hf://owner/repo/path':'本地文件、URL 或 hf://owner/repo/path',
-    'Type (text/image/upscale/other)':'类型（text/image/upscale/other）',
+    'Local file, folder, URL, or hf://owner/repo/path':'本地文件、文件夹、URL 或 hf://owner/repo/path',
+    'Type (text/image/upscale/video/other)':'类型（text/image/upscale/video/other）',
+    'Additional model file (local path, URL, or hf://owner/repo/path; empty to finish)':'附加模型文件（本地路径、URL 或 hf://owner/repo/path；留空结束）',
     'Display name':'显示名称', 'Image tier (fast/balanced/max)':'图像档位（fast/balanced/max）',
     'Image format (checkpoint/diffusion)':'图像格式（checkpoint/diffusion）',
     'Image steps':'图像步数', 'Image CFG':'图像 CFG', 'Text context':'文本上下文',
@@ -63,8 +65,8 @@ class OneLineProgress:
         self.last = key
         cols = shutil.get_terminal_size((80, 24)).columns
         # Truncate the label, never the percent/counter suffix.
-        room = max(8, cols - 1 - len(suffix))
-        label = self.label if len(self.label) <= room else self.label[:room - 1] + "\u2026"
+        room = max(8, cols - 1 - ui_text.text_width(suffix))
+        label = ui_text.clip_ellipsis(self.label, room)
         text = label + suffix
         sys.stdout.write("\r\x1b[K" + text)
         sys.stdout.flush()
@@ -152,6 +154,27 @@ def filename(source):
     return name
 
 
+def source_relpath(source):
+    """Destination path relative to the model folder.
+
+    hf:// sources keep their in-repo subpath (video models are usually a
+    tree: transformer/, vae/, text_encoder/...); other sources land flat
+    under their filename. Components are sanitized and traversal is refused.
+    """
+    if source.startswith("hf://"):
+        parts = source[5:].split("/", 2)
+        if len(parts) != 3 or not all(parts):
+            raise ValueError("HuggingFace URL format: hf://owner/repo/path/to/file")
+        comps = []
+        for comp in urllib.parse.unquote(parts[2]).replace("\\", "/").split("/"):
+            comp = re.sub(r'[<>:"|?*\x00-\x1f]', "_", comp).strip(" .")
+            if not comp:
+                raise ValueError("Bad path component in source: " + source)
+            comps.append(comp)
+        return "/".join(comps)
+    return filename(source)
+
+
 def gguf_type(path):
     # Only read the GGUF header and early metadata keys; never scan the tensor payload.
     if not path or not path.is_file() or path.suffix.lower() != ".gguf":
@@ -161,6 +184,8 @@ def gguf_type(path):
     if head[:4] != b"GGUF":
         return None
     lower = head.lower()
+    if any(x in lower for x in (b"minimax", b"hunyuan", b"ltx", b"wanvideo")):
+        return "video"
     if b"stable-diffusion" in lower or b"flux" in lower or b"diffusion" in lower:
         return "image"
     if b"general.architecture" in lower:
@@ -168,10 +193,25 @@ def gguf_type(path):
     return None
 
 
+def _is_video_name(n):
+    # Substring keywords are unambiguous; wan/ltx/h3 match whole name tokens
+    # (wan2.2, ltx-video, minimax-h3) so e.g. "wanda" or "flash3" stay out.
+    if any(x in n for x in ("minimax", "hunyuan", "video")):
+        return True
+    for token in re.split(r"[^a-z0-9]+", n):
+        if token == "h3" or token.startswith("ltx"):
+            return True
+        if token.startswith("wan") and (len(token) == 3 or token[3].isdigit()):
+            return True
+    return False
+
+
 def detect(name, path=None):
     n = name.lower()
     if any(x in n for x in ("upscal", "esrgan", "realesrgan", "ultrasharp", "swinir")) or n.endswith((".pth", ".onnx")):
         return "upscale"
+    if _is_video_name(n):
+        return "video"
     if any(x in n for x in ("flux", "diffusion", "sdxl", "pony", "realvis", "chroma", "checkpoint")):
         return "image"
     if n.endswith(".safetensors"):
@@ -205,11 +245,13 @@ def verify(path, size=None, sha256=None):
 
 def download(url, target, size=None, sha256=None):
     target.parent.mkdir(parents=True, exist_ok=True)
-    check_space(target, size)
     part = target.with_name(target.name + ".part")
     if target.is_file():
+        # Already complete: verify and finish without demanding free space
+        # for a download that will not happen.
         verify(target, size, sha256)
         return
+    check_space(target, size)
     offset = part.stat().st_size if part.exists() else 0
     for attempt in range(2):
         req = urllib.request.Request(url, headers={"User-Agent": "AI-SSD-deploy/1", **({"Range": "bytes=%d-" % offset} if offset else {})})
@@ -266,7 +308,24 @@ def copy_local(source, target, size=None, sha256=None):
     verify(source, size, sha256)
     if source.resolve() == target.resolve():
         return
+    if sha256 and target.is_file():
+        # Identical copy already in place (multi-file redeploy/resume):
+        # a matching SHA256 is proof enough to skip re-copying gigabytes.
+        try:
+            verify(target, size, sha256)
+            return
+        except ValueError:
+            pass
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Same-volume hardlink avoids re-reading/re-writing gigabytes; the
+    # source was already verified above. Cross-volume falls through to copy.
+    try:
+        if target.exists():
+            target.unlink()
+        os.link(source, target)
+        return
+    except OSError:
+        pass
     check_space(target, size or source.stat().st_size)
     part = target.with_name(target.name + ".part")
     if part.exists():
@@ -302,14 +361,60 @@ def model_path(entry):
     return p if p.is_absolute() else ROOT / p
 
 
+def model_dir(entry):
+    """Folder holding the model: explicit model_dir, else the primary
+    file's folder (or the path itself when it already is a folder)."""
+    md = entry.get("model_dir")
+    if md:
+        p = Path(md).expanduser()
+        return p if p.is_absolute() else ROOT / p
+    p = model_path(entry)
+    return p if p.is_dir() else p.parent
+
+
+def entry_files(entry):
+    """[(path, size, sha256)] for a multi-file entry, else None.
+
+    files[].path is stored relative to ROOT (like entry.path); a path
+    relative to the model folder is also accepted for hand-written entries.
+    Raises ValueError on a malformed files list.
+    """
+    files = entry.get("files")
+    if files is None:
+        return None
+    if not isinstance(files, list) or not files:
+        raise ValueError("files must be a non-empty list")
+    out = []
+    for item in files:
+        if not isinstance(item, dict) or not item.get("path"):
+            raise ValueError("each files entry needs a path")
+        p = Path(item["path"]).expanduser()
+        if not p.is_absolute():
+            root_rel = ROOT / p
+            if root_rel.exists() or p.parts[:1] == ("models",):
+                p = root_rel
+            else:
+                p = model_dir(entry) / p
+        out.append((p, item.get("size"), item.get("sha256")))
+    return out
+
+
 def entry_state(entry):
+    if not isinstance(entry, dict) or not entry.get("type"):
+        return "NOT INSTALLED"
     if entry["type"] == "other":
         return "NO ENGINE"
     try:
-        # Menu rendering must not hash a 100+ GB model on every key press.
-        verify(model_path(entry), entry.get("size"))
+        # Menu rendering must not hash a 100+ GB model on every key press:
+        # existence + recorded size only, for every file of the model.
+        files = entry_files(entry)
+        if files is not None:
+            for path, size, _sha in files:
+                verify(path, size)
+        else:
+            verify(model_path(entry), entry.get("size"))
         return "READY"
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyError):
         return "NOT INSTALLED"
 
 
@@ -328,21 +433,128 @@ def cli_args(entry, prompt=None, input_image=None):
                 if not cpath.is_absolute():
                     cpath = ROOT / cpath
                 args += [flag, str(cpath)]
-        args += ["-p", prompt or "a photorealistic portrait, natural light", "-W", str(dimension), "-H", str(dimension), "--steps", str(entry.get("steps", IMAGE_STEPS.get(entry.get("tier"), 20))), "--cfg-scale", str(entry.get("cfg", 5)), "--params-backend", "disk", "--vae-tiling"]
-        args += ["--mmap" if mmap else "--no-mmap"]
+        steps = entry.get("steps", IMAGE_STEPS.get(entry.get("tier"), 20))
+        args += ["-p", prompt or "a photorealistic portrait, natural light", "-W", str(dimension), "-H", str(dimension), "--steps", str(steps), "--cfg-scale", str(entry.get("cfg", 5))]
+        # Extreme-memory planner (menu cap G + actual available, exact
+        # segmented VAE, checkpoint); its fallback is segmented, never
+        # blend tiling. Custom VAE class unknown: segmented refusal in
+        # sd.cpp is explicit, not a silent quality loss.
+        try:
+            sys.path.insert(0, str(ROOT))
+            from runner_integration import planner_args
+            args += planner_args("custom", args, str(ROOT), dimension,
+                                 dimension, int(steps),
+                                 mmap_enabled=bool(mmap))
+        except Exception:
+            # Fallback must still bound --max-ram (missing = unbounded
+            # in sd.cpp, silently lifting the menu-G cap). memory_cap
+            # is standalone stdlib; if even it fails, honour an env
+            # cap directly as the last resort.
+            args += ["--params-backend", "disk", "--vae-segmented"]
+            try:
+                from memory_cap import fallback_max_ram_args, thread_args
+                args += fallback_max_ram_args() + thread_args()
+            except Exception:
+                raw = (os.environ.get("IMAGE_MEMORY_BUDGET_GB") or "")
+                raw = raw.strip().lower()
+                for suffix in ("gib", "gb", "g"):
+                    if raw.endswith(suffix):
+                        raw = raw[:-len(suffix)].strip()
+                        break
+                try:
+                    cap_gib = float(raw)
+                except ValueError:
+                    cap_gib = 0.0
+                if 0 < cap_gib <= 1024:
+                    budget = int(cap_gib * 1024 ** 3)
+                    runtime = min(min(96 * 1024 ** 2,
+                                      max(48 * 1024 ** 2, budget // 12)),
+                                  budget // 2)
+                    args += ["--max-ram", "%.3f" % max(
+                        0.001,
+                        int((budget - runtime) / 1024 ** 3 * 1000) / 1000)]
+                else:
+                    # No readable cap: fail closed, not unbounded.
+                    args += ["--max-ram", "0.001"]
+                # Threads bounded by the env-cap budget (one per
+                # 256MiB); IMAGE_THREADS only within that bound.
+                try:
+                    _want = int(os.environ.get('IMAGE_THREADS') or 0)
+                except ValueError:
+                    _want = 0
+                _limit = 1   # unknown budget: fail closed
+                if 0 < cap_gib <= 1024:
+                    _limit = max(1, min(os.cpu_count() or 1,
+                                        int(cap_gib * 4)))
+                args += ['--threads', str(max(1, min(_want, _limit))
+                                          if _want > 0 else _limit)]
+            args += ["--mmap" if mmap else "--no-mmap"]
         output = entry["id"] + "-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".png"
         return args + ["-o", str(storage.path("images") / output)]
+    if kind == "video":
+        # Engine not chosen yet: emit the runner command template only.
+        # launch() refuses to run it while video_runner.py is absent, so
+        # nothing pretends to generate video.
+        output = str(entry.get("id", "video")) + "-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f") + ".mp4"
+        return [str(ROOT / "video_runner.py"), "--model-dir", str(model_dir(entry)),
+                "--prompt", prompt or "a short cinematic video, natural motion",
+                "--output", str(storage.path("videos") / output)]
     if kind == "upscale":
         if not input_image:
             raise ValueError("An input image is required")
         src = Path(input_image).expanduser().resolve()
         if not src.is_file():
             raise FileNotFoundError(src)
-        return ["-M", "upscale", "-i", str(src), "--upscale-model", str(model), "--upscale-repeats", "1", "--upscale-tile-size", "128", "--mmap" if mmap else "--no-mmap", "-o", str(src.with_name(src.stem + "-4x.png"))]
+        return ["-M", "upscale", "-i", str(src), "--upscale-model", str(model), "--upscale-repeats", "1", "--upscale-tile-size", "128"] + _upscale_memory_args() + ["--mmap" if mmap else "--no-mmap", "-o", str(src.with_name(src.stem + "-4x.png"))]
     raise ValueError("Other models need a supported type before they can launch")
 
 
+
+def _upscale_memory_args():
+    """Menu-G cap bound for ESRGAN upscale (missing --max-ram is
+    unbounded in sd.cpp). memory_cap is standalone stdlib; if even it
+    fails, honour an env cap directly as the last resort."""
+    try:
+        from memory_cap import upscale_memory_args
+        return upscale_memory_args()
+    except Exception:
+        args = ["--params-backend", "disk"]
+        raw = (os.environ.get("IMAGE_MEMORY_BUDGET_GB") or "").strip().lower()
+        for suffix in ("gib", "gb", "g"):
+            if raw.endswith(suffix):
+                raw = raw[:-len(suffix)].strip()
+                break
+        try:
+            cap_gib = float(raw)
+        except ValueError:
+            cap_gib = 0.0
+        if 0 < cap_gib <= 1024:
+            budget = int(cap_gib * 1024 ** 3)
+            runtime = min(min(96 * 1024 ** 2,
+                              max(48 * 1024 ** 2, budget // 12)),
+                          budget // 2)
+            args += ["--max-ram", "%.3f" % max(
+                0.001, int((budget - runtime) / 1024 ** 3 * 1000) / 1000)]
+        else:
+            # No readable cap at all: fail closed at the planner
+            # floor instead of unbounded (missing --max-ram).
+            args += ["--max-ram", "0.001"]
+        # Threads bounded by the same budget (one per 256MiB);
+        # IMAGE_THREADS honoured only within that bound.
+        try:
+            want = int(os.environ.get("IMAGE_THREADS") or 0)
+        except ValueError:
+            want = 0
+        limit = 1   # unknown budget: fail closed
+        if 0 < cap_gib <= 1024:
+            limit = max(1, min(os.cpu_count() or 1, int(cap_gib * 4)))
+        args += ["--threads", str(max(1, min(want, limit)) if want > 0 else limit)]
+        return args
+
 def engine(kind, dry_run=False):
+    if kind == "video":
+        # cli_args() supplies video_runner.py as the first argument.
+        return sys.executable
     if os.name == "nt":
         import importlib.util
         spec = importlib.util.spec_from_file_location("frw", ROOT / "firstrun-win.py")
@@ -360,7 +572,12 @@ def engine(kind, dry_run=False):
 
 def launch(entry, prompt=None, input_image=None, dry_run=False):
     if not dry_run:
-        verify(model_path(entry), entry.get("size"), entry.get("sha256"))
+        files = entry_files(entry)
+        if files is not None:
+            for path, size, sha in files:
+                verify(path, size, sha)
+        else:
+            verify(model_path(entry), entry.get("size"), entry.get("sha256"))
         if entry["type"] == "image":
             for key in ("t5xxl", "clip_l", "vae", "llm"):
                 if entry.get(key):
@@ -373,10 +590,19 @@ def launch(entry, prompt=None, input_image=None, dry_run=False):
     print("CMD:", subprocess.list2cmdline(args) if os.name == "nt" else " ".join(__import__("shlex").quote(x) for x in args))
     if dry_run:
         return 0
+    if entry["type"] == "video" and not (ROOT / "video_runner.py").is_file():
+        raise FileNotFoundError(
+            "Video engine not installed yet (runner undecided): expected %s. "
+            "The model files are registered and verified; generation starts "
+            "once a video_runner.py exists. / 视频引擎尚未安装（runner 未定）："
+            "缺少 %s，模型文件已登记并校验，装上 video_runner.py 后即可生成。"
+            % (ROOT / "video_runner.py", ROOT / "video_runner.py"))
     if not Path(args[0]).is_file():
         raise FileNotFoundError("Engine missing: " + args[0])
     if entry["type"] == "image":
         (storage.path("images")).mkdir(exist_ok=True)
+    if entry["type"] == "video":
+        (storage.path("videos")).mkdir(parents=True, exist_ok=True)
     if entry.get("auto_swap"):
         if os.name == "nt":
             import importlib.util
@@ -399,9 +625,12 @@ def launch(entry, prompt=None, input_image=None, dry_run=False):
             if not state.exists():
                 subprocess.run([sys.executable, str(ROOT / "exclusive.py"), "on"], check=True)
                 exclusive_started = True
-        rc = subprocess.call(args, cwd=str(Path(args[0]).parent))
+        rc = subprocess.call(args, cwd=str(ROOT if entry["type"] == "video" else Path(args[0]).parent))
         if entry["type"] == "image":
             out = args[args.index("-o") + 1]
+            print(("DONE: " if rc == 0 and Path(out).is_file() else "FAILED rc=%d " % rc) + out, flush=True)
+        if entry["type"] == "video":
+            out = args[args.index("--output") + 1]
             print(("DONE: " if rc == 0 and Path(out).is_file() else "FAILED rc=%d " % rc) + out, flush=True)
         return rc
     finally:
@@ -411,7 +640,11 @@ def launch(entry, prompt=None, input_image=None, dry_run=False):
 
 def ask(label, default=""):
     label = tr(label)
-    value = input("%s [%s]: " % (label, default) if default != "" else label + ": ").strip()
+    prompt = "%s [%s]: " % (label, default) if default != "" else label + ": "
+    if ui_text.text_width(prompt) > max(20, ui_text.terminal_columns() - 1):
+        ui_text.print_wrapped(prompt.rstrip())
+        prompt = "> "
+    value = input(prompt).strip()
     return value or str(default)
 
 
@@ -441,17 +674,77 @@ def choose_flags():
             checks[int(choice)-1] = not checks[int(choice)-1]
 
 
+def _plan_item(source, size=None, sha256=None):
+    url = source_url(source)
+    return {"source": source, "url": url,
+            "local": None if url else Path(source).expanduser().resolve(),
+            "rel": source_relpath(source), "size": size, "sha256": sha256}
+
+
+def build_plan(source, extra_files=()):
+    """Ordered file plan for one model: primary file first.
+
+    The main source may be a local folder (expanded recursively, subpaths
+    preserved, largest file becomes the primary); extra sources are single
+    files/URLs added beside it. Returns (plan, folder_source).
+    """
+    folder = None
+    if not source_url(source):
+        candidate = Path(source).expanduser()
+        if candidate.is_dir():
+            folder = candidate.resolve()
+    if folder is not None:
+        plan = []
+        for path in sorted(folder.rglob("*")):
+            if path.is_symlink():
+                raise ValueError("Symlink in model folder: " + str(path))
+            if not path.is_file() or path.name.endswith(".part"):
+                continue
+            plan.append({"source": str(path), "url": None, "local": path.resolve(),
+                         "rel": path.relative_to(folder).as_posix(),
+                         "size": path.stat().st_size, "sha256": None})
+        if not plan:
+            raise ValueError("Model folder is empty: " + str(folder))
+        # Primary = largest component (the diffusion transformer, usually).
+        plan.sort(key=lambda item: -item["size"])
+        primary, rest = plan[0], sorted(plan[1:], key=lambda item: item["rel"])
+        plan = [primary] + rest
+    else:
+        plan = [_plan_item(source)]
+    for extra in extra_files or ():
+        if not source_url(extra) and Path(extra).expanduser().is_dir():
+            raise ValueError("Additional source is a folder; use it as the main source instead: " + extra)
+        plan.append(_plan_item(extra))
+    seen = {}
+    for item in plan:
+        key = item["rel"].lower()  # Windows/macOS filesystems fold case
+        if key in seen:
+            raise ValueError("Two sources map to the same model file: %s and %s"
+                             % (seen[key], item["source"]))
+        seen[key] = item["source"]
+    return plan, folder
+
+
 def wizard():
     print("部署新模型  |  回车接受默认值\n" if LANG=='zh' else "DEPLOY NEW MODEL  |  Enter accepts defaults\n")
-    source = ask("Local file, URL, or hf://owner/repo/path")
+    source = ask("Local file, folder, URL, or hf://owner/repo/path")
     if not source:
         return 2
-    detected = detect(filename(source), Path(source) if not source_url(source) else None)
+    is_folder = not source_url(source) and Path(source).expanduser().is_dir()
+    detected = detect(filename(source), None if is_folder or source_url(source) else Path(source))
     print("检测到的类型：" if LANG=='zh' else "Detected type:", detected)
-    kind = ask("Type (text/image/upscale/other)", detected).lower()
+    kind = ask("Type (text/image/upscale/video/other)", detected).lower()
     if kind not in TYPES:
         raise ValueError("Invalid model type")
-    name = ask("Display name", Path(filename(source)).stem)
+    extra_files = []
+    if kind == "video" and not is_folder:
+        # Video models are multi-file: keep asking until an empty line.
+        while True:
+            extra = ask("Additional model file (local path, URL, or hf://owner/repo/path; empty to finish)")
+            if not extra:
+                break
+            extra_files.append(extra)
+    name = ask("Display name", filename(source) if is_folder else Path(filename(source)).stem)
     add, mmap, swap, exclusive, now = choose_flags()
     tier = ask("Image tier (fast/balanced/max)", "balanced") if kind == "image" else None
     if tier and tier not in ("fast", "balanced", "max"):
@@ -466,9 +759,11 @@ def wizard():
     if kind == "image" and architecture == "diffusion":
         print("如该架构需要，请输入配套模型本地路径/URL/hf://（会下载/复制到 U 盘模型目录）：" if LANG=='zh' else "Companion local path/URL/hf:// if required (downloaded/copied beside the model):")
         companions = {key: ask(key) for key in ("t5xxl", "clip_l", "vae", "llm")}
-    size = ask("Expected bytes (optional)")
-    sha = ask("SHA256 (optional)")
-    options = dict(source=source, type=kind, name=name, add_to_menu=add, mmap=mmap,
+    # Expected size/SHA256 describe the primary file; a folder source has
+    # per-file values computed during deploy instead.
+    size = ask("Expected bytes (optional)") if not is_folder else None
+    sha = ask("SHA256 (optional)") if not is_folder else None
+    options = dict(source=source, extra_files=extra_files, type=kind, name=name, add_to_menu=add, mmap=mmap,
                    auto_swap=swap, exclusive=exclusive, tier=tier, architecture=architecture, steps=steps, cfg=cfg,
                    ctx=ctx, size=size, sha256=sha, now=now, **companions)
     return deploy(options)
@@ -477,40 +772,87 @@ def wizard():
 def deploy(o, dry_run=False):
     source = o["source"]
     name = filename(source)
-    url = source_url(source)
-    local = None if url else Path(source).expanduser().resolve()
-    kind = o.get("type") or detect(name, local)
+    plan, folder = build_plan(source, o.get("extra_files"))
+    primary = plan[0]
+    kind = o.get("type") or detect(name, None if folder else primary["local"])
     if kind not in TYPES:
         raise ValueError("Invalid model type")
-    ident = re.sub(r"[^a-z0-9]+", "-", (o.get("name") or Path(name).stem).lower()).strip("-")[:48]
+    default_name = name if folder else Path(name).stem
+    ident = re.sub(r"[^a-z0-9]+", "-", (o.get("name") or default_name).lower()).strip("-")[:48]
     if not ident:
         raise ValueError("Display name needs letters or digits")
-    target = ROOT / "models/custom" / ident / name
+    now = o.get("now", True)
+    target_dir = ROOT / "models/custom" / ident
+    target = target_dir / primary["rel"]
     size = int(o["size"]) if o.get("size") else None
     sha = o.get("sha256") or None
     if sha and not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
         raise ValueError("SHA256 must be 64 hexadecimal characters")
+    if folder and (size is not None or sha):
+        raise ValueError("--size/--sha256 describe a single primary file; "
+                         "folder sources record per-file size/SHA256 automatically")
+    if size is not None: primary["size"] = size
+    if sha: primary["sha256"] = sha.lower()
     existing = registry()
-    prior = next((e for e in existing if e["id"] == ident), None)
-    prior_path = Path(prior["path"]) if prior else None
+    prior = next((e for e in existing if isinstance(e, dict) and e.get("id") == ident), None)
+    prior_path = Path(prior["path"]) if prior and prior.get("path") else None
     prior_on_usb = bool(prior_path and (not prior_path.is_absolute()
                                         or ROOT in prior_path.resolve().parents))
     if prior is not None and prior_on_usb and entry_state(prior) == "READY" and admin.visible('custom:'+ident):
         raise ValueError("A model with this display name is already registered and installed")
-    if prior is not None and not o.get("now", True):
+    if prior is not None and not now:
         admin.restore('custom:'+ident)
         print('模型已恢复到菜单：' if LANG=='zh' else 'Model restored to menu:', ident)
         return 0
     # prior but NOT INSTALLED + download now: fall through and (re)deploy
     # into the same folder, replacing the registry entry below.
-    if o.get("now", True) and not url and not local.is_file():
-        raise FileNotFoundError(local)
-    entry = {"id": ident, "name": o.get("name") or Path(name).stem, "type": kind,
-             "source": source, "path": target.relative_to(ROOT).as_posix() if o.get("now", True) else (str(local) if local else target.relative_to(ROOT).as_posix()),
+    if now:
+        for item in plan:
+            if not item["url"] and not item["local"].is_file():
+                raise FileNotFoundError(item["local"])
+    multi = kind == "video" or len(plan) > 1
+    if multi:
+        # Record every file with size+SHA256: from the local source when
+        # present, otherwise filled in after download/copy below.
+        for item in plan:
+            if item["local"] is not None and item["local"].is_file():
+                if item["size"] is None:
+                    item["size"] = item["local"].stat().st_size
+                if not item["sha256"]:
+                    item["sha256"] = digest(item["local"])
+    def portable(path):
+        # Register-only sources already on the AI volume must stay portable:
+        # record ROOT-relative paths, never the mount point of the machine
+        # that happened to register them (WSL/Pengwin/host paths differ).
+        try:
+            return Path(path).resolve().relative_to(ROOT.resolve()).as_posix()
+        except ValueError:
+            return str(path)
+    def recorded_path(item):
+        if now or item["url"]:
+            return (target_dir / item["rel"]).relative_to(ROOT).as_posix()
+        return portable(item["local"])
+    entry = {"id": ident, "name": o.get("name") or default_name, "type": kind,
+             "source": source, "path": recorded_path(primary),
              "add_to_menu": bool(o.get("add_to_menu", True)), "mmap": bool(o.get("mmap", setting("mmap"))),
              "auto_swap": bool(o.get("auto_swap", setting("auto_swap"))), "exclusive": bool(o.get("exclusive", False))}
-    if size is not None: entry["size"] = size
-    if sha: entry["sha256"] = sha.lower()
+    if multi:
+        if now or primary["url"]:
+            entry["model_dir"] = target_dir.relative_to(ROOT).as_posix()
+        elif folder:
+            entry["model_dir"] = portable(folder)
+        else:
+            entry["model_dir"] = portable(primary["local"].parent)
+        entry["files"] = []
+        for item in plan:
+            record = {"path": recorded_path(item)}
+            if item["size"] is not None: record["size"] = item["size"]
+            if item["sha256"]: record["sha256"] = item["sha256"]
+            entry["files"].append(record)
+    if primary["size"] is not None and (multi or size is not None):
+        entry["size"] = primary["size"]
+    if primary["sha256"] and (multi or sha):
+        entry["sha256"] = primary["sha256"]
     if kind == "text": entry["ctx"] = int(o.get("ctx") or 16384)
     if kind == "image":
         tier = o.get("tier") or "balanced"
@@ -523,7 +865,7 @@ def deploy(o, dry_run=False):
                 if o.get("now", True) and not dry_run:
                     # Companion files travel with the USB copy: download/copy
                     # them beside the model and store a relative path.
-                    ctarget = target.parent / filename(value)
+                    ctarget = target_dir / filename(value)
                     curl = source_url(value)
                     if curl:
                         download(curl, ctarget)
@@ -538,11 +880,38 @@ def deploy(o, dry_run=False):
         print(json.dumps(entry, indent=2, ensure_ascii=False))
         print("DRY-RUN: no download, copy, or registration")
         return 0
-    if o.get("now", True):
-        if url: download(url, target, size, sha)
-        else: copy_local(local, target, size, sha)
-        verify(target, size, sha)
-    kept = [e for e in existing if e["id"] != ident]
+    if now:
+        # Whole-model space precheck (known sizes only), so a multi-file
+        # deploy fails before filling the disk halfway through the set.
+        needed = 0
+        for item in plan:
+            if item["size"] is None:
+                continue
+            dest = target_dir / item["rel"]
+            have = dest.stat().st_size if dest.is_file() else 0
+            part = dest.with_name(dest.name + ".part")
+            if not have and part.is_file():
+                have = min(part.stat().st_size, item["size"])
+            needed += max(0, item["size"] - have)
+        check_space(target_dir / "model-files", needed)
+        for index, item in enumerate(plan):
+            dest = target_dir / item["rel"]
+            if item["url"]:
+                download(item["url"], dest, item["size"], item["sha256"])
+            else:
+                copy_local(item["local"], dest, item["size"], item["sha256"])
+            verify(dest, item["size"], item["sha256"])
+            if multi:
+                # Fill in whatever the source could not tell us up front
+                # (e.g. a URL download with no declared size/SHA256).
+                record = entry["files"][index]
+                record["size"] = dest.stat().st_size
+                if not record.get("sha256"):
+                    record["sha256"] = digest(dest)
+        if multi:
+            entry["size"] = entry["files"][0]["size"]
+            entry["sha256"] = entry["files"][0]["sha256"]
+    kept = [e for e in existing if not (isinstance(e, dict) and e.get("id") == ident)]
     atomic_bytes(REGISTRY, (json.dumps(kept + [entry], ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
     admin.restore('custom:'+ident)
     print("已登记：" if LANG=='zh' else "Registered:", entry["name"], "|", entry_state(entry))
@@ -553,7 +922,12 @@ def main():
     global LANG
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--lang',choices=('zh','en'))
-    p.add_argument("source", nargs="?")
+    p.add_argument("source", nargs="?",
+                   help="local file/folder, URL, or hf://owner/repo/path")
+    p.add_argument("--file", dest="extra_files", action="append", default=[],
+                   metavar="SOURCE",
+                   help="additional model file (local path, URL, or "
+                        "hf://owner/repo/path); repeat for multi-file models")
     p.add_argument("--type", choices=TYPES)
     p.add_argument("--name")
     p.add_argument("--size", type=int)
@@ -581,11 +955,16 @@ def main():
         except (OSError,ValueError): LANG='zh'
     if args.list:
         for e in registry():
+            # One malformed entry must not blank every menu's model list;
+            # tabs/newlines in a display name would break the row format.
+            if not isinstance(e, dict) or not e.get("id") or not e.get("type"):
+                continue
             if e.get("add_to_menu", True) and admin.visible('custom:'+e['id']):
-                print("%s\t%s\t%s\t%s" % (e["id"], e["type"], e["name"], entry_state(e)))
+                label = re.sub(r"[\t\r\n]+", " ", str(e.get("name") or e["id"]))
+                print("%s\t%s\t%s\t%s" % (e["id"], e["type"], label, entry_state(e)))
         return 0
     if args.launch:
-        e = next((e for e in registry() if e["id"] == args.launch), None)
+        e = next((e for e in registry() if isinstance(e, dict) and e.get("id") == args.launch), None)
         if e is None:
             raise ValueError("Unknown model: " + args.launch)
         return launch(e, args.prompt, args.input_image, args.dry_run)

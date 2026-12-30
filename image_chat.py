@@ -17,6 +17,16 @@ import sys
 import threading
 import time
 import unicodedata
+import file_input
+import ui_text
+try:
+    import skills as skillmod
+    import instruction_compiler as compiler
+    import compiler_ux
+except ImportError:
+    skillmod = None
+    compiler = None
+    compiler_ux = None
 
 try:
     import translate as prompt_translate
@@ -80,13 +90,15 @@ def model_error(tier):
     return ""
 DEFAULT_NEGATIVE = "bad hands, bad anatomy, ugly, deformed, blurry"
 COMMANDS = ["/help", "/back", "/quit", "/cancel", "/model", "/mode", "/size",
-            "/steps", "/seed", "/negative", "/upscale", "/translate", "/view", "/preview", "/history", "/resume", "/clear", "/new",
-            "/status", "/retry"]
+            "/steps", "/seed", "/negative", "/init", "/img2img", "/strength", "/upscale", "/translate", "/view", "/preview", "/history", "/resume", "/clear", "/new",
+            "/status", "/retry", "/skill", "/skills", "/compile", "/go"]
 HELP = ("/model max|balanced|fast|chroma|lustify|pixelwave|bigasp|pony 切换模型（/mode 弹窗选择）\n"
         "/size 宽x高 尺寸（如 /size 1024x1024）  /steps 步数  /seed 种子（-1 随机）\n"
+        "/init [路径] [强度] 输入图 img2img（- 清除，可拖拽粘贴路径）  /strength 0-1 重绘强度（默认0.75）\n"
         "/negative 文本 负面提示词（- 清除）  /status 状态  /retry 重跑上一条\n"
         "/upscale ask|on|off 生成后放大：询问/自动4倍/不放大（默认询问，询问时 o 选倍数 2/4/8/16）\n"
         "/translate on|off 中文 prompt 自动译英（默认开，离线翻译）\n"
+        "/skill [名称|-] 选择图像 skill（提示将使用重编模型）  /skills 列表  /compile preview on|off 重编预览确认（y 生成/n 原指令/c 修改）\n"
         "/view [路径] 放大查看图片（默认最新一张，/preview 同义）  /history 历史记录列表（回车看详情，r 继续，Esc 返回）  /resume 选择历史记录继续（载入 prompt/参数）  /new 开始新对话（清空上下文、参数重置默认，历史保留）  /clear 清空对话区  /cancel 取消生成\n"
         "/back 返回菜单  /quit 退出  /help 帮助  PgUp/PgDn 滚动  Tab 补全命令")
 
@@ -125,26 +137,24 @@ def pad(s, n):
 
 
 def wrapped(text, n):
-    for line in clean(text).split("\n"):
-        buf = []
-        used = 0
-        for c in line:
-            w = char_width(c)
-            if buf and used + w > n:
-                yield "".join(buf)
-                buf = []
-                used = 0
-            buf.append(c)
-            used += w
-        yield "".join(buf)
+    return ui_text.wrap_text(clean(text), n)
 
 
-def build_env(seed, negative, dry_run=False):
+def build_env(seed, negative, dry_run=False, init_img="", strength=None, cfg=None):
     env = dict(os.environ)
     if seed is not None and seed >= 0:
         env["IMAGE_SEED"] = str(seed)
     if negative is not None:
         env["IMAGE_NEGATIVE"] = negative
+    if init_img:
+        env["IMAGE_INIT_IMG"] = str(init_img)
+        env["IMAGE_STRENGTH"] = str(0.75 if strength is None else strength)
+    else:
+        env.pop("IMAGE_INIT_IMG", None); env.pop("IMAGE_STRENGTH", None)
+    if cfg is not None:
+        env["IMAGE_CFG"] = str(cfg)
+    else:
+        env.pop("IMAGE_CFG", None)
     if dry_run:
         env["IMAGE_DRY_RUN"] = "1"
     return env
@@ -464,10 +474,22 @@ def clear_terminal_graphics():
 
 
 class Generator:
-    """Runs run-image.sh (which owns all sd-cli parameter logic) in a thread."""
+    """Resident sd-server when available, else one-shot runner thread.
+
+    Resident path keeps weights cached in the server process across
+    generations (planner budget still bounds residency); any failure
+    before sampling falls back to the one-shot runner so generation
+    never breaks because of residency. IMAGE_RESIDENT=off disables.
+    """
 
     def __init__(self, tier, prompt, w, h, steps, seed, negative, cmd=None, env=None):
         self.events = queue.Queue()
+        self.proc = None
+        self._resident = None
+        env = env or build_env(seed, negative)
+        if cmd is None and self._try_resident(
+                tier, prompt, w, h, steps, seed, negative, env):
+            return
         self.proc = subprocess.Popen(
             cmd or run_command(tier, prompt, w, h, steps),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -510,8 +532,103 @@ class Generator:
             return
         self.events.put(("done", (rc, out_path)))
 
+    def _try_resident(self, tier, prompt, w, h, steps, seed, negative, env):
+        try:
+            import datetime
+            import image_resident
+            from image_specs import TIERS
+            from runner_integration import planner_args
+            if not image_resident.resident_enabled(env):
+                return False
+            if tier not in TIERS or env.get("IMAGE_DRY_RUN"):
+                return False
+            binary = port.sd_server_binary()
+            if not pathlib.Path(binary).is_file():
+                try:
+                    import resident_watchdog
+                    resident_watchdog.record_degradation(
+                        "image",
+                        "sd-server binary missing (%s), one-shot fallback"
+                        % binary)
+                except Exception:
+                    pass
+                return False
+            tier_args = [str(ROOT / t) if t.startswith("models/") else t
+                         for t in TIERS[tier][1]]
+            try:
+                pargs = planner_args(
+                    tier, TIERS[tier][1], str(ROOT), int(w), int(h),
+                    int(steps), mmap_enabled=bool(port.settings()["mmap"]),
+                    env=env)
+            except Exception as exc:
+                # A bounded-plan refusal must not degrade into an
+                # unbounded one-shot run.
+                from memory_planner import NoFeasibleBudget
+                if isinstance(exc, NoFeasibleBudget):
+                    self.events.put(("error", str(exc)))
+                    return True
+                raise
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            output = storage.path("images") / (tier + "-" + stamp + ".png")
+            log = storage.path("logs") / "image-resident.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                import resident_watchdog
+                resident_watchdog.ensure_watchdog()
+            except Exception:
+                pass
+            server = image_resident.MANAGER.get(
+                binary, tier, tier_args, pargs, ROOT, env=env,
+                popen_kwargs=port.popen_session_kwargs(),
+                log_path=str(log))
+            self._resident = server
+            reused = server.generations > 0
+            self.events.put(("line",
+                             "常驻模型已加载，复用权重缓存" if reused
+                             else "常驻模型加载中（首次）"))
+
+            def work():
+                try:
+                    out = server.generate(
+                        prompt, negative, w, h, steps, seed=seed,
+                        init_img=env.get("IMAGE_INIT_IMG", ""),
+                        strength=float(env.get("IMAGE_STRENGTH", "0.75")),
+                        cfg=(float(env["IMAGE_CFG"])
+                             if env.get("IMAGE_CFG") else None),
+                        output=output)
+                    self.events.put(("line", "DONE: " + str(out)))
+                    self.events.put(("done", (0, str(out))))
+                except Exception as exc:
+                    self.events.put(("error", "resident: " + str(exc)))
+
+            self.thread = threading.Thread(target=work, daemon=True)
+            self.thread.start()
+            return True
+        except Exception as exc:
+            # Resident failure -> one-shot fallback is a degradation:
+            # record + alarm + tell the user, never silent.
+            try:
+                import resident_watchdog
+                resident_watchdog.record_degradation(
+                    "image",
+                    "sd-server resident failed (%r), one-shot fallback"
+                    % (exc,))
+                resident_watchdog.ensure_watchdog()
+            except Exception:
+                pass
+            self.events.put(("line",
+                             "⚠ 常驻 sd-server 失败，已降级 one-shot 并记录报警"))
+            return False
+
     def cancel(self):
-        if self.proc.poll() is None:
+        if self._resident is not None:
+            # Cancelling unloads the resident model; next generation
+            # reloads. Checkpoint dir keeps resumable state.
+            import image_resident
+            image_resident.MANAGER.shutdown()
+            self._resident = None
+        elif self.proc is not None and self.proc.poll() is None:
             port.terminate_group(self.proc)
 
 
@@ -532,11 +649,17 @@ class App:
         self.steps = MODELS[tier][2]
         self.seed = -1
         self.negative = DEFAULT_NEGATIVE
+        self.init_img = ""
+        self.strength = 0.75
+        self.cfg = None  # None = tier fixed --cfg-scale
         self.gen = None
         self.gen_kind = "image"
         self.gen_source = ""
         self.upscale_mode = "ask"
         self.translate_on = True
+        self.skill_name = ""
+        self.pending_compiled = None
+        self.editing_compiled = None
         self.trans_cache = {}
         self.pending = None          # 原始 prompt，翻译中
         self.trans_queue = queue.Queue()
@@ -633,7 +756,9 @@ class App:
             return (3, (w - ww) // 2, max(hh, 7), ww)
         if self.popup in ("upscale", "upscale_factor", "upscale_warn"):
             ww = min(72, w - 4)
-            hh = 10 if self.popup == "upscale_warn" else 8
+            path_lines = ui_text.wrap_text(self.ask_path, min(72, w - 4) - 4)[:2]
+            extra = len(path_lines) - 1
+            hh = (10 if self.popup == "upscale_warn" else 8) + extra
         else:
             ww, hh = min(70, w - 4), len(KEYS) + 6
         return (3, (w - ww) // 2, hh, ww)
@@ -700,15 +825,18 @@ class App:
             self._thumb_drawn = False
             return
         self.put(0, 1, "图像生成" + (" [预览]" if self.preview else ""), self.accent)
-        status = self.state + " | " + "%dx%d" % (self.w, self.h) + " | 步数 " + str(self.steps) \
-            + " | seed " + ("随机" if self.seed < 0 else str(self.seed)) \
-            + " | 放大 " + {"ask": "询问", "on": "自动", "off": "关"}[self.upscale_mode] \
-            + " | 译英 " + ("开" if self.translate_on else "关")
-        self.put(1, 1, self.name() + "  |  " + status, self.accent)
+        self.put(1, 1, ui_text.fit_segments(
+            [self.name(), self.state, "%dx%d" % (self.w, self.h),
+             "步数 " + str(self.steps),
+             "seed " + ("随机" if self.seed < 0 else str(self.seed)),
+             "放大 " + {"ask": "询问", "on": "自动", "off": "关"}[self.upscale_mode],
+             "译英 " + ("开" if self.translate_on else "关")],
+            w - 2, sep="  |  "), self.accent)
         if self.pending is not None:
             elapsed = int(time.monotonic() - self.trans_started)
-            self.put(2, 1, "翻译中… 已用 %s | 中文 prompt 译英（离线） | 翻译中不可输入指令，仅 /cancel 可取消"
-                     % fmt_dur(elapsed))
+            self.put(2, 1, ui_text.fit_segments(
+                ["翻译中… 已用 %s" % fmt_dur(elapsed),
+                 "中文 prompt 译英（离线）", "仅 /cancel 可取消"], w - 2))
         elif self.gen is not None:
             self.put(2, 1, self.progress_line(w))
         else:
@@ -728,13 +856,15 @@ class App:
                     lines.append((line, self.accent if role == "你" else
                                   curses.A_DIM if role == "系统" else 0, None, None))
             lines.append(("", 0, None, None))
-        room = h - 7
+        msg_lines = ui_text.message_lines(self.message, w)
+        room = max(1, h - 6 - len(msg_lines))
         self.scroll = min(self.scroll, max(0, len(lines) - room))
         end = max(0, len(lines) - self.scroll)
         visible = lines[max(0, end - room):end]
         for i, (line, attr, _tp, _tr) in enumerate(visible):
             self.put(3 + i, 1, line, attr)
-        self.put(h - 4, 1, self.message, curses.A_DIM)
+        for i, line in enumerate(msg_lines):
+            self.put(h - 3 - len(msg_lines) + i, 1, line, curses.A_DIM)
         self.put(h - 3, 1, "-" * (w - 3))
         prefix = "你 > "
         self.put(h - 2, 1, prefix, self.accent)
@@ -747,7 +877,7 @@ class App:
         else:
             self.put(h - 2, 1 + width(prefix), clip(self.buf[start:], available))
         self.put(h - 1, 1, self.busy_hint() or
-                 "/new  /model  /size  /steps  /seed  /negative  /upscale  /translate  /view  /history  /back  /help",
+                 ("/new  /model  /size  /steps  /seed  /negative  /upscale  /translate  /view  /history  /back  /help" if w >= 100 else "/new  /model  /size  /steps  /skill  /view  /history  /back  /help"),
                  curses.A_DIM)
         cy = h - 2
         cx = min(w - 2, 1 + width(prefix) + width(self.buf[start:self.cursor]))
@@ -805,7 +935,9 @@ class App:
             return
         if self.popup in ("upscale", "upscale_factor", "upscale_warn"):
             ww = min(72, w - 4)
-            hh = 10 if self.popup == "upscale_warn" else 8
+            path_lines = ui_text.wrap_text(self.ask_path, min(72, w - 4) - 4)[:2]
+            extra = len(path_lines) - 1
+            hh = (10 if self.popup == "upscale_warn" else 8) + extra
             top = 3  # anchored top so inline thumbnail stays visible below popup
             left = (w - ww) // 2
             for y in range(hh):
@@ -813,27 +945,27 @@ class App:
             self.put(top, left, "+" + "-" * (ww - 2) + "+")
             if self.popup == "upscale":
                 self.put(top + 1, left + 2, "生成完成，是否放大？", self.accent, ww - 4)
-                self.put(top + 2, left + 2, self.ask_path, 0, ww - 4)
-                self.put(top + 3, left + 2, "放大模型 4x-UltraSharp，输出同目录 -Nx.png", 0, ww - 4)
-                self.put(top + 5, left + 2, "y 放大 4 倍    n 不放大    o 其他倍数",
+                [self.put(top + 2 + i, left + 2, line, 0, ww - 4) for i, line in enumerate(path_lines)]
+                self.put(top + 3 + extra, left + 2, "放大模型 4x-UltraSharp，输出同目录 -Nx.png", 0, ww - 4)
+                self.put(top + 5 + extra, left + 2, "y 放大 4 倍    n 不放大    o 其他倍数",
                          curses.A_REVERSE | curses.A_BOLD, ww - 4)
             elif self.popup == "upscale_factor":
                 self.put(top + 1, left + 2, "输入放大倍数（只支持 2 / 4 / 8 / 16）", self.accent, ww - 4)
-                self.put(top + 2, left + 2, self.ask_path, 0, ww - 4)
-                self.put(top + 4, left + 2, "倍数 > " + self.factor_buf + "_",
+                [self.put(top + 2 + i, left + 2, line, 0, ww - 4) for i, line in enumerate(path_lines)]
+                self.put(top + 4 + extra, left + 2, "倍数 > " + self.factor_buf + "_",
                          curses.A_REVERSE | curses.A_BOLD, ww - 4)
                 if self.factor_error:
-                    self.put(top + 5, left + 2, self.factor_error, curses.A_BOLD, ww - 4)
-                self.put(top + 6, left + 2, "回车确认    Esc 返回", 0, ww - 4)
+                    self.put(top + 5 + extra, left + 2, self.factor_error, curses.A_BOLD, ww - 4)
+                self.put(top + 6 + extra, left + 2, "回车确认    Esc 返回", 0, ww - 4)
             else:
                 f = self.pending_factor
                 self.put(top + 1, left + 2, "确认放大 %d 倍？" % f, self.accent, ww - 4)
-                self.put(top + 2, left + 2, self.ask_path, 0, ww - 4)
-                self.put(top + 3, left + 2, "后果：重复放大，细节是模型编造的、会变假；", 0, ww - 4)
-                self.put(top + 4, left + 2, "输出 %dx%d，文件体积和耗时大增（约 %d 倍像素）；"
+                [self.put(top + 2 + i, left + 2, line, 0, ww - 4) for i, line in enumerate(path_lines)]
+                self.put(top + 3 + extra, left + 2, "后果：重复放大，细节是模型编造的、会变假；", 0, ww - 4)
+                self.put(top + 4 + extra, left + 2, "输出 %dx%d，文件体积和耗时大增（约 %d 倍像素）；"
                          % (self.w * f, self.h * f, f * f), 0, ww - 4)
-                self.put(top + 5, left + 2, "内存占用很高，虚拟机里可能失败，NAS 上更稳妥。", 0, ww - 4)
-                self.put(top + 7, left + 2, "y 确认放大    n 取消",
+                self.put(top + 5 + extra, left + 2, "内存占用很高，虚拟机里可能失败，NAS 上更稳妥。", 0, ww - 4)
+                self.put(top + 7 + extra, left + 2, "y 确认放大    n 取消",
                          curses.A_REVERSE | curses.A_BOLD, ww - 4)
             self.put(top + hh - 1, left, "+" + "-" * (ww - 2) + "+")
             return
@@ -849,8 +981,8 @@ class App:
             mark = "> " if i == self.pick else "  "
             current = " [当前]" if key == self.tier else ""
             attr = curses.A_REVERSE | curses.A_BOLD if i == self.pick else 0
-            label = mark + str(i + 1) + " " + self.name(key) + " | " + MODELS[key][1] + current
-            self.put(top + 2 + i, left + 2, pad(label, ww - 4), attr, ww - 4)
+            label = ui_text.fit_segments([mark + str(i + 1) + " " + self.name(key), MODELS[key][1] + current], ww - 4)
+            self.put(top + 2 + i, left + 2, pad(ui_text.clip_ellipsis(label, ww - 4), ww - 4), attr, ww - 4)
         self.put(top + 2 + len(KEYS), left + 2, "↑↓ 选择  回车切换  Esc 取消", 0, ww - 4)
         self.put(top + 3 + len(KEYS), left + 2, "切换只改档位和默认步数，不加载模型。", 0, ww - 4)
         self.put(top + hh - 1, left, "+" + "-" * (ww - 2) + "+")
@@ -868,6 +1000,7 @@ class App:
         old = self.tier
         self.tier = tier
         self.steps = MODELS[tier][2]
+        self.cfg = None
         self.note("已切换：" + self.name(old) + " -> " + self.name()
                   + " | 步数重置为 " + str(self.steps))
 
@@ -894,6 +1027,24 @@ class App:
             self.last_result = ("success", out)
             self.message = "预览生成完成 | " + out
             self.after_success(out)
+            return
+        skill = None
+        if skillmod is not None and compiler is not None:
+            hits = skillmod.resolve(prompt, self.skill_name or None, target="image", model=self.tier)
+            skill = hits[0] if hits else None
+        if skill is not None:
+            self.pending = prompt
+            self.trans_started = time.monotonic()
+            self.trans_procs = []
+            self.state = "TRANSLATING"
+            self._pre_compile = (self.steps, self.w, self.h,
+                                 self.strength, self.negative, self.cfg)
+            notice = compiler_ux.compiling_notice(
+                skill["name"], available=compiler.model_available())
+            self.note(notice)
+            self.message = notice
+            threading.Thread(target=self._compile_worker,
+                             args=(prompt, skill), daemon=True).start()
             return
         need = self.translate_on and prompt_translate is not None and (
             prompt_translate.has_cjk(prompt)
@@ -934,23 +1085,103 @@ class App:
                 out_prompt = translated
         self.trans_queue.put((prompt, out_prompt, out_negative, notes))
 
+    def _compile_worker(self, prompt, skill):
+        try:
+            compiled = compiler.compile_instruction(
+                "image", prompt, skill, proc_holder=self.trans_procs,
+                model=self.tier)
+            notes = [compiler.describe(compiled)]
+            # Chinese translation is preview-only; y sends English alone.
+            translation = (compiler.translate_preview(compiled["prompt"])
+                           if compiled["prompt"] != prompt else None)
+            if compiled.get("steps"):
+                self.steps = compiled["steps"]
+            if compiled.get("cfg"):
+                self.cfg = float(compiled["cfg"])
+            if compiled.get("width") and compiled.get("height"):
+                self.w, self.h = compiled["width"], compiled["height"]
+            if skill.get("params", {}).get("strength") is not None:
+                self.strength = skill["params"]["strength"]
+            self.trans_queue.put((prompt, compiled["prompt"],
+                                  compiled.get("negative") or self.negative,
+                                  notes, {"compiled": True,
+                                          "translation": translation}))
+        except Exception as exc:
+            self.trans_queue.put((prompt, prompt, self.negative,
+                                  ["编译失败：%s。将用原文继续。" % exc],
+                                  {"compiled": False}))
+
+    def _edited_preview_worker(self, pend, edited):
+        translation = (compiler.translate_preview(edited)
+                       if compiler is not None else None)
+        self.trans_queue.put((pend["original"], edited, pend["negative"],
+                              [], {"compiled": True, "edited": True,
+                                   "translation": translation,
+                                   "pre": pend.get("pre")}))
+
     def check_translate(self):
         if self.pending is None:
             return
         try:
-            original, prompt, negative, notes = self.trans_queue.get_nowait()
+            item = self.trans_queue.get_nowait()
         except queue.Empty:
             return
+        original, prompt, negative, notes = item[:4]
+        meta = item[4] if len(item) > 4 else None
         self.pending = None
         self.state = "READY"
         for n in notes:
             self.note(n)
+        edited = bool(meta and meta.get("edited"))
+        if (meta and meta.get("compiled") and compiler is not None
+                and (compiler.load_settings()["preview"] or edited)
+                and (prompt != original or edited)):
+            self.pending_compiled = {
+                "original": original, "prompt": prompt,
+                "negative": negative,
+                "translation": meta.get("translation"),
+                "pre": (meta.get("pre") if edited
+                        else getattr(self, "_pre_compile", None))}
+            self.note(compiler_ux.preview_notice(
+                prompt, translation=meta.get("translation"),
+                edited=edited))
+            self.message = "重编预览：y 生成 | n 原指令 | c 修改"
+            return
         self.start_generation(original, prompt, negative)
+
+    def compiled_choice(self, choice):
+        """y generate compiled / n original / c edit in input box."""
+        pend = self.pending_compiled
+        if not pend:
+            return False
+        action, prompt, negative = compiler_ux.resolve(
+            choice, pend["original"], pend["prompt"], pend["negative"],
+            original_negative=pend["pre"][4] if pend.get("pre") else None)
+        if action == "invalid":
+            self.message = "重编预览：y 生成 | n 原指令 | c 修改"
+            return True
+        self.pending_compiled = None
+        if action == "edit":
+            self.editing_compiled = pend
+            self.buf = prompt
+            self.cursor = len(self.buf)
+            self.note(compiler_ux.edit_notice())
+            self.message = "修改后按 Enter 显示修改后预览（英文+中文翻译），再选 y/n/c"
+            return True
+        if choice == "n" and pend.get("pre"):
+            pre = pend["pre"]
+            (self.steps, self.w, self.h,
+             self.strength, self.negative) = pre[:5]
+            self.cfg = pre[5] if len(pre) > 5 else None
+            self.note("不接受重编，使用原指令生成。")
+        self.start_generation(pend["original"], prompt, negative)
+        return True
 
     def start_generation(self, original, prompt, negative):
         try:
             self.gen = Generator(self.tier, prompt, self.w, self.h,
-                                 self.steps, self.seed, negative)
+                                 self.steps, self.seed, negative,
+                                 env=build_env(self.seed, negative, init_img=self.init_img, strength=self.strength, cfg=self.cfg))
         except Exception as exc:
             self.note("启动失败：" + str(exc))
             return
@@ -1529,6 +1760,21 @@ class App:
             elif arg:
                 self.negative = arg
             self.note("负面提示词：" + (self.negative or "（无）"))
+        elif op in ("/init", "/img2img"):
+            try:
+                path, strength = file_input.parse_init_image(arg)
+            except ValueError as exc:
+                self.message = str(exc); return
+            self.init_img = str(path) if path else ""
+            if strength is not None: self.strength = strength
+            self.note("img2img 输入图：" + (self.init_img + " | 强度 %.2f" % self.strength if self.init_img else "（无，文生图）"))
+        elif op == "/strength":
+            try: v = float(arg)
+            except ValueError: v = -1
+            if not 0 <= v <= 1:
+                self.message = "用法：/strength 0-1（0 保留原图，1 完全重绘）"; return
+            self.strength = v
+            self.note("img2img 强度 %.2f" % v)
         elif op == "/upscale":
             if arg.lower() in ("ask", "on", "off"):
                 self.upscale_mode = arg.lower()
@@ -1540,6 +1786,42 @@ class App:
                 return
             self.note("生成后放大：" + {"ask": "询问（y/n）", "on": "自动放大",
                                         "off": "不放大"}[self.upscale_mode])
+        elif op in ("/skill", "/skills"):
+            if skillmod is None:
+                self.message = "skills 模块不可用"
+            elif not arg or op == "/skills":
+                allsk = skillmod.for_model(skillmod.enabled_skills(), self.tier)
+                img = [n for n in sorted(allsk) if "image" in allsk[n].get("types", ["text"])]
+                self.note("图像 skills：" + (", ".join(img) or "无")
+                          + "\n用法 /skill 名称 选择，/skill - 清除；当前："
+                          + (self.skill_name or "无（关键词自动匹配）"))
+            elif arg == "-":
+                self.skill_name = ""
+                self.note("已清除 skill（关键词自动匹配）")
+            elif arg in skillmod.for_model(skillmod.enabled_skills(), self.tier) and "image" in skillmod.enabled_skills()[arg].get("types", ["text"]):
+                self.skill_name = arg
+                self.note(compiler_ux.skill_selected_notice(
+                    arg, available=compiler.model_available())
+                    if compiler is not None and compiler_ux is not None
+                    else "已选 skill：" + arg)
+            else:
+                self.message = "没有这个图像 skill：" + arg
+        elif op == "/compile":
+            if compiler is None:
+                self.message = "编译器模块不可用"
+            elif arg.lower() in ("preview on", "preview off"):
+                settings = compiler.load_settings()
+                settings["preview"] = arg.lower().endswith("on")
+                compiler.save_settings(settings)
+                self.note("编译预览确认：" + ("开" if settings["preview"] else "关"))
+            else:
+                st = compiler.load_settings()
+                self.note("指令编译器：模型" + ("就绪" if compiler.model_available() else "未下载（模板直拼）")
+                          + " | 预览确认" + ("开" if st["preview"] else "关")
+                          + " | /compile preview on|off")
+        elif op == "/go":
+            if not self.compiled_choice("y"):
+                self.message = "没有待确认的重编预览"
         elif op == "/translate":
             if arg.lower() in ("on", "off"):
                 self.translate_on = arg.lower() == "on"
@@ -1575,8 +1857,14 @@ class App:
             self.steps = MODELS[self.tier][2]
             self.seed = -1
             self.negative = DEFAULT_NEGATIVE
+            self.init_img = ""
+            self.strength = 0.75
+            self.cfg = None
             self.upscale_mode = "ask"
             self.translate_on = True
+            self.skill_name = ""
+            self.pending_compiled = None
+            self.editing_compiled = None
             self.last_prompt = ""
             self.last_image = ""
             self.last_result = ("none", "")
@@ -1595,6 +1883,7 @@ class App:
                          "随机" if self.seed < 0 else self.seed,
                          self.upscale_mode + " | 译英 " + ("开" if self.translate_on else "关"),
                          self.negative or "（无）", storage.path("images")))
+            if self.init_img: self.note("img2img 输入图：" + self.init_img + " | 强度 %.2f" % self.strength)
         elif op == "/retry":
             if self.last_prompt:
                 self.begin(self.last_prompt)
@@ -1673,11 +1962,32 @@ class App:
                 self.popup = None
                 self.message = "切换已取消。"
             return
+        if (self.pending_compiled and not self.buf
+                and isinstance(k, str) and k.lower() in ("y", "n", "c")):
+            self.compiled_choice(k.lower())
+            return
         if k in ("\n", "\r", curses.KEY_ENTER):
             text = self.buf.strip()
             self.buf = ""
             self.cursor = 0
-            if self.busy_verb() and text:
+            if self.editing_compiled is not None:
+                pend, self.editing_compiled = self.editing_compiled, None
+                if text:
+                    # Edited text previews again (English + Chinese)
+                    # with y/n/c; nothing generates until y.
+                    self.transcript.append(("你", text))
+                    self.pending = pend["original"]
+                    self.state = "TRANSLATING"
+                    self.message = "正在翻译修改后预览…"
+                    threading.Thread(target=self._edited_preview_worker,
+                                     args=(pend, text),
+                                     daemon=True).start()
+                else:
+                    self.message = "修改内容为空，已取消。"
+            elif self.pending_compiled and compiler_ux is not None \
+                    and compiler_ux.parse_choice(text):
+                self.compiled_choice(compiler_ux.parse_choice(text))
+            elif self.busy_verb() and text:
                 normalized = ("/" + text[1:]) if text.startswith(("／",)) else text
                 if normalized.split()[0].lower() == "/cancel":
                     self.command("/cancel")
@@ -1801,9 +2111,16 @@ def main():
     if len(args) > 1 or (args and args[0] not in MODELS):
         raise SystemExit("Usage: image_chat.py [--preview] [" + "|".join(KEYS) + "]")
     tier = args[0] if args else "fast"
-    if preview:
-        with storage.preview_home(): return curses.wrapper(lambda s: App(s, tier, preview).run())
-    return curses.wrapper(lambda s: App(s, tier, preview).run())
+    try:
+        if preview:
+            with storage.preview_home(): return curses.wrapper(lambda s: App(s, tier, preview).run())
+        return curses.wrapper(lambda s: App(s, tier, preview).run())
+    finally:
+        try:
+            import image_resident
+            image_resident.MANAGER.shutdown()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

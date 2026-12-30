@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import unicodedata
+import ui_text
 
 ROOT = port.ROOT
 FACTORS = [2, 4, 8, 16]
@@ -62,16 +63,7 @@ def clip(s, n):
 
 
 def wrapped(text, n):
-    for line in clean(text).split("\n"):
-        buf, used = [], 0
-        for c in line:
-            w = char_width(c)
-            if buf and used + w > n:
-                yield "".join(buf)
-                buf, used = [], 0
-            buf.append(c)
-            used += w
-        yield "".join(buf)
+    return ui_text.wrap_text(clean(text), n)
 
 
 def split_progress(buf, chunk):
@@ -627,13 +619,15 @@ class App:
                     lines.append((line, self.accent if role == "你" else
                                   curses.A_DIM if role == "系统" else 0, None, None))
             lines.append(("", 0, None, None))
-        room = h - 7
+        msg_lines = ui_text.message_lines(self.message, w)
+        room = max(1, h - 6 - len(msg_lines))
         self.scroll = min(self.scroll, max(0, len(lines) - room))
         end = max(0, len(lines) - self.scroll)
         visible = lines[max(0, end - room):end]
         for i, (line, attr, _tp, _tr) in enumerate(visible):
             self.put(3 + i, 1, line, attr)
-        self.put(h - 4, 1, self.message, curses.A_DIM)
+        for i, line in enumerate(msg_lines):
+            self.put(h - 3 - len(msg_lines) + i, 1, line, curses.A_DIM)
         self.put(h - 3, 1, "-" * (w - 3))
         prefix = "你 > "
         self.put(h - 2, 1, prefix, self.accent)
@@ -650,7 +644,7 @@ class App:
         else:
             self.put(h - 2, 1 + width(prefix), clip(self.buf[start:], available))
         self.put(h - 1, 1, self.busy_hint() or
-                 "/new  /factor  /batch  /view  /cancel  /status  /history  /clear  /back  /help",
+                 ("/new  /factor  /batch  /view  /cancel  /status  /history  /clear  /back  /help" if w >= 80 else "/new  /factor  /batch  /view  /back  /help"),
                  curses.A_DIM)
         cy = h - 2
         cx = min(w - 2, 1 + width(prefix) + width(self.buf[start:self.cursor]))
@@ -722,7 +716,7 @@ class App:
             for i, lab in enumerate(labels):
                 mark = "> " if i == self.pick else "  "
                 attr = curses.A_REVERSE | curses.A_BOLD if i == self.pick else 0
-                self.put(top + 2 + i, left + 2, (mark + lab).ljust(ww - 4), attr, ww - 4)
+                self.put(top + 2 + i, left + 2, ui_text.pad(ui_text.clip_ellipsis(mark + lab, ww - 4), ww - 4), attr, ww - 4)
             self.put(top + 7, left + 2, "↑↓ 选择  回车确认  数字键 2/4/8 直达  Esc 取消", 0, ww - 4)
             self.put(top + 8, left + 2, "8 倍以上会先提示后果再确认。", 0, ww - 4)
         elif self.popup == "warn":
@@ -742,16 +736,16 @@ class App:
             if self.job_total <= 1 and ok:
                 self.put(top + 1, left + 2, "放大完成（%d 倍）" % self.factor, self.accent, ww - 4)
                 self.put(top + 2, left + 2, "成果地址：", 0, ww - 4)
-                self.put(top + 3, left + 2, ok[0][2], curses.A_BOLD, ww - 4)
+                [self.put(top + 3 + i, left + 2, line, curses.A_BOLD, ww - 4) for i, line in enumerate(ui_text.wrap_text(ok[0][2], ww - 4)[:max(1, hh - 7)])]
             elif self.job_total <= 1:
                 self.put(top + 1, left + 2, "放大失败", self.accent, ww - 4)
-                self.put(top + 2, left + 2, bad[0][2] if bad else "", 0, ww - 4)
+                [self.put(top + 2 + i, left + 2, line, 0, ww - 4) for i, line in enumerate(ui_text.wrap_text(bad[0][2] if bad else "", ww - 4)[:max(1, hh - 6)])]
             else:
                 self.put(top + 1, left + 2, "批量放大完成：成功 %d / 失败 %d（共 %d）"
                          % (len(ok), len(bad), self.job_total), self.accent, ww - 4)
                 row = top + 2
                 for src, good, detail in self.results[:hh - 6]:
-                    self.put(row, left + 2, ("✓ " if good else "✗ ") + detail, 0, ww - 4)
+                    self.put(row, left + 2, ui_text.clip_ellipsis(("✓ " if good else "✗ ") + detail, ww - 4), 0, ww - 4)
                     row += 1
             self.put(top + hh - 3, left + 2, "下一步：", 0, ww - 4)
             self.put(top + hh - 2, left + 2,

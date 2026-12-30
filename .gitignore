@@ -13,3 +13,4 @@ __pycache__/
 *.bak-*
 .backup-*/
 NotoSansMonoCJKsc-Regular.otf
+desktop-executor/target/

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Vagabrain AI Menu
+Comment=Portable local AI menu
+Exec=ai
+Icon=icon.png
+Terminal=true
+Categories=Utility;

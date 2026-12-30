@@ -1,0 +1,17 @@
+[package]
+name = "vagabrain-desktop-executor"
+version = "0.1.0"
+edition = "2021"
+description = "Vagabrain desktop control executor core (Rust, std-only, single binary)"
+license = "MIT"
+
+# Zero crates.io dependencies: the binary must build offline on a fresh
+# machine and ship as one file with no runtime dependencies.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,6 +1,7 @@
 import json,re,unicodedata,sys
 from pathlib import Path
 import local_storage as storage
+import ui_text
 def language(preview=False):
     if __import__("os").getenv("NASAI_ENGLISH"):return "en"
     try:return json.loads((storage.path('memory/settings.json')).read_text()).get('ui','zh')
@@ -16,11 +17,24 @@ helptext="""/settings 设置   /settings reply auto|zh|en 回答语言   /settin
 pairs="""TEXT MODELS (BigMoeOnEdge)|文本模型（BigMoeOnEdge）
 IMAGE MODELS (stable-diffusion.cpp)|图像模型（stable-diffusion.cpp）
 IMAGE UPSCALER|图像放大
+mmap (all text/image/upscale/video models)|mmap（全部文本/图像/放大/视频模型）
 Import host storage ZIP|导入主机数据 ZIP
 Export host storage ZIP|导出主机数据 ZIP
 Deploy new model|部署新模型
 Delete model|删除模型
-UP/DOWN Navigate  ENTER Select  1-14 Quick select  D/R/E/S/M/P/F/L/I/X/Q|↑↓ 选择  回车 确认  1-14 快速选择  D 部署 R 删除 E 独占 S swap M mmap P 密码 F 首次部署 L 语言 I 导入 X 导出 Q 退出
+UP/DOWN Navigate  ENTER Select  1-14 Quick select|↑↓ 选择  回车 确认  1-14 快速选择
+D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q|D 部署  R 删除  E 独占 S swap M mmap G 内存上限 K Skills C 编译器常驻 A 桌面控制  P 密码 F 首次部署 L 语言 I 导入 X 导出 Q 退出
+PORTABLE - no models deployed yet (D to deploy)|便携版 - 尚未部署模型（按 D 部署）
+No models deployed yet - use D to deploy a model|尚未部署模型 - 按 D 部署新模型
+Auto swap (RAM-sized swapfile)|自动 swap（按内存算 swapfile）
+Auto swap (system managed)|自动 swap（系统管理）
+Stop inference|停止推理
+ON|开
+Memory cap (image models max RAM)|最高内存占用（图像模型）
+Skills (prompt skills for text chat)|Skills（文本对话提示词技能）
+C  Compiler resident (small model + skills)|C  编译器常驻（小模型 + skills）
+A  Desktop control (local agent)|A  桌面控制（本地 agent）
+AUTO|自动
 First-run setup / dependencies|首次部署 / 依赖安装
 Interface Language|界面语言
 (max quality, slow)|（极致档，慢）
@@ -187,26 +201,24 @@ def tr(s):
     if s.startswith('/') or re.match(r'^[a-f0-9]{12} ',s) or s.startswith('FTS5'):return s
     return pattern.sub(lambda m:table[m[0]],s)
 def width(s):
-    return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in s)
+    return ui_text.text_width(s)
 def pad(s,n):
-    # One line only: truncate by display width with an ellipsis, then pad.
-    s=str(s).replace('\n',' ').replace('\r',' ')
-    if width(s)>n:
-        out='';used=0
-        for c in s:
-            n0=2 if unicodedata.east_asian_width(c) in 'WF' else 1
-            if used+n0>n-1:break
-            out+=c;used+=n0
-        s=out+'\u2026'
-    return s+' '*max(0,n-width(s))
+    return ui_text.pad(s,n)
 if __name__=='__main__':
     zh=language()=='zh'
+    inner=ui_text.menu_inner_width()
     for line in sys.stdin:
-        m=re.match(r'^(\| )(.*)( \|)(\n?)$',line)
+        m=re.match(r'^(\x1b\[[0-9;]*m)?(\| )(.*)( \|)(\x1b\[[0-9;]*m)?(\n?)$',line)
         if m:
-            inner=tr(m.group(2).rstrip()) if zh else m.group(2).rstrip()
-            line='| '+pad(inner,72)+' |'+m.group(4)
-        elif zh:
+            ansi=m.group(1) or ''
+            inner_text=tr(m.group(3).rstrip()) if zh else m.group(3).rstrip()
+            for text in ui_text.box_lines(inner_text,inner):
+                print(ansi+'| '+text+' |'+(m.group(5) or ''),end=m.group(6) or '\n')
+            continue
+        m=re.match(r'^(\x1b\[[0-9;]*m)?\+-+\+(\x1b\[[0-9;]*m)?(\n?)$',line)
+        if m:
+            print((m.group(1) or '')+'+'+'-'*(inner+2)+'+'+(m.group(2) or ''),end=m.group(3) or '\n')
+            continue
+        if zh:
             line=tr(line)
         print(line,end='')
-

@@ -18,6 +18,23 @@ def quote(cmd):
     return subprocess.list2cmdline(cmd) if port.WINDOWS else shlex.join(cmd)
 
 
+def apply_cfg_override(args):
+    """IMAGE_CFG (compiler/profile cfg) replaces the tier's fixed
+    --cfg-scale in place; never append a duplicate flag."""
+    raw = os.environ.get("IMAGE_CFG")
+    if not raw:
+        return args
+    cfg = float(raw)
+    if not 0 < cfg <= 100:
+        raise ValueError("IMAGE_CFG must be >0 and <=100")
+    out = list(args)
+    for i, tok in enumerate(out[:-1]):
+        if tok == "--cfg-scale":
+            out[i + 1] = str(cfg)
+            return out
+    return out + ["--cfg-scale", str(cfg)]
+
+
 def command(tier, prompt, width, height, steps, output, dry_run=False):
     if tier not in TIERS:
         raise ValueError("Unknown image tier: " + tier)
@@ -25,12 +42,27 @@ def command(tier, prompt, width, height, steps, output, dry_run=False):
     for token in TIERS[tier][1]:
         args.append(str(ROOT / token) if token.startswith("models/") else token)
     args += ["-p", prompt, "-n", os.environ.get("IMAGE_NEGATIVE", "bad hands, bad anatomy, ugly, deformed, blurry"),
-             "-W", str(width), "-H", str(height), "--steps", str(steps),
-             "--params-backend", "disk", "--mmap" if port.settings()["mmap"] else "--no-mmap", "--vae-tiling"]
+             "-W", str(width), "-H", str(height), "--steps", str(steps)]
+    # Extreme-memory planner: placement/budget/tiling args derived from the
+    # actual machine and model files; falls back to the old fixed flags
+    # (--params-backend disk --vae-tiling + mmap switch) on any failure.
+    # IMAGE_THREADS is honoured by planner_args within the budget
+    # bound; do not append it here (unbounded duplicate).
+    from runner_integration import planner_args
+    args += planner_args(tier, TIERS[tier][1], str(ROOT),
+                         int(width), int(height), int(steps),
+                         mmap_enabled=bool(port.settings()["mmap"]))
+    if os.environ.get("IMAGE_INIT_IMG"):
+        init = Path(os.environ["IMAGE_INIT_IMG"]).expanduser()
+        if not dry_run and not init.is_file():
+            raise ValueError("init image missing: " + str(init))
+        strength = float(os.environ.get("IMAGE_STRENGTH", "0.75"))
+        if not 0 <= strength <= 1:
+            raise ValueError("IMAGE_STRENGTH must be 0..1")
+        args += ["--init-img", str(init), "--strength", str(strength)]
+    args = apply_cfg_override(args)
     if os.environ.get("IMAGE_SEED"):
         args += ["--seed", os.environ["IMAGE_SEED"]]
-    if os.environ.get("IMAGE_THREADS"):
-        args += ["--threads", os.environ["IMAGE_THREADS"]]
     return [str(port.sd_binary(dry_run))] + args + ["-o", str(output)]
 
 
@@ -55,6 +87,38 @@ def run_sd(args, log, dry_run):
         return proc.wait()
 
 
+
+def _upscale_memory_args():
+    """Menu-G cap bound for ESRGAN upscale (missing --max-ram is
+    unbounded in sd.cpp). memory_cap is standalone stdlib; if even it
+    fails, honour an env cap directly as the last resort."""
+    try:
+        from memory_cap import upscale_memory_args
+        return upscale_memory_args()
+    except Exception:
+        args = ["--params-backend", "disk"]
+        raw = (os.environ.get("IMAGE_MEMORY_BUDGET_GB") or "").strip().lower()
+        for suffix in ("gib", "gb", "g"):
+            if raw.endswith(suffix):
+                raw = raw[:-len(suffix)].strip()
+                break
+        try:
+            cap_gib = float(raw)
+        except ValueError:
+            cap_gib = 0.0
+        if 0 < cap_gib <= 1024:
+            budget = int(cap_gib * 1024 ** 3)
+            runtime = min(min(96 * 1024 ** 2,
+                              max(48 * 1024 ** 2, budget // 12)),
+                          budget // 2)
+            args += ["--max-ram", "%.3f" % max(
+                0.001, int((budget - runtime) / 1024 ** 3 * 1000) / 1000)]
+        else:
+            # No readable cap at all: fail closed at the planner
+            # floor instead of unbounded (missing --max-ram).
+            args += ["--max-ram", "0.001"]
+        return args
+
 def upscale(src, output, factor, log, dry_run):
     if factor not in (2, 4, 8, 16):
         print("FAILED upscale factor must be 2, 4, 8 or 16", flush=True)
@@ -76,7 +140,7 @@ def upscale(src, output, factor, log, dry_run):
     tmp = output.with_name(output.stem + "-tmp.png") if half else output
     args = [str(port.sd_binary(dry_run)), "-M", "upscale", "-i", str(src),
             "--upscale-model", str(model), "--upscale-repeats", "2" if factor in (8, 16) else "1",
-            "--upscale-tile-size", "128", "--mmap" if port.settings()["mmap"] else "--no-mmap", "-o", str(tmp)]
+            "--upscale-tile-size", "128"] + _upscale_memory_args() + ["--mmap" if port.settings()["mmap"] else "--no-mmap", "-o", str(tmp)]
     rc = run_sd(args, log, dry_run)
     if rc == 0 and half:
         half_cmd = [sys.executable, "-B", str(ROOT / "png_half.py"), str(tmp), str(output)]

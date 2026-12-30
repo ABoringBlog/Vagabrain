@@ -39,6 +39,29 @@ def swap_status():
     print("macOS manages swap dynamically. Keep sufficient free space on the Mac system volume.")
 
 
+# sd-cli-required-options: keep in sync across firstrun* + tools/runtime_check.py
+SD_CLI_REQUIRED_OPTIONS = ("--backend", "--params-backend", "--max-ram", "--max-vram",
+    "--threads", "--batched-cfg", "--attn-type",
+    "--vae-segmented", "--vae-scratch-dir",
+    "--vae-workspace-mb", "--checkpoint-dir",
+    "--resume-from", "--disable-prefetch",
+    "--mmap", "--no-mmap", "--diffusion-model",
+    "--t5xxl", "--clip_l", "--llm", "--vae",
+    "--cfg-scale", "--sampling-method", "--scheduler",
+    "--flow-shift", "--clip-skip", "--extra-sample-args",
+    "--linear-type", "--init-img", "--strength",
+    "--steps", "--seed")
+
+def sd_cli_missing_options(sd):
+    try:
+        r = subprocess.run([str(sd), "--help"], capture_output=True,
+                           text=True, timeout=20)
+        help_text = (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.SubprocessError):
+        return list(SD_CLI_REQUIRED_OPTIONS)
+    return [opt for opt in SD_CLI_REQUIRED_OPTIONS if opt not in help_text]
+
+
 def check():
     ok = True
     def row(name, good, detail=""):
@@ -52,6 +75,12 @@ def check():
         row(name, (ROOT / name).is_dir())
     row("host localai", storage.writable(), str(storage.storage_dir()))
     row("sd-cli", port.sd_binary(True).is_file(), str(port.sd_binary(True)))
+    if port.sd_binary(True).is_file():
+        missing = sd_cli_missing_options(port.sd_binary(True))
+        row("sd-cli options", not missing,
+            "all planner options present" if not missing else
+            "MISSING " + ",".join(missing) +
+            " - stale sd-cli build; planner commands will fail")
     row("llama-server", port.text_binary(True).is_file(), str(port.text_binary(True)))
     row("llama-cli", port.translate_binary(True).is_file(), str(port.translate_binary(True)))
     row("chafa", port.chafa_binary().is_file(), str(port.chafa_binary()))
@@ -63,9 +92,24 @@ def check():
         row("deployed-models", isinstance(reg, list),
             "%d deployed (0 is valid; use menu D to deploy)" % (len(reg) if isinstance(reg, list) else -1))
         for e in (reg if isinstance(reg, list) else []):
-            p = Path(e.get("path", ""))
-            if not p.is_absolute(): p = ROOT / p
-            row("model " + str(e.get("name", e.get("id", "?"))), p.is_file(), str(p))
+            if not isinstance(e, dict):
+                continue
+            # Multi-file entries: every files[] component must exist with
+            # its recorded size, not just the primary path.
+            items = [(i.get("path", ""), i.get("size")) for i in e.get("files") or []
+                     if isinstance(i, dict)] or [(e.get("path", ""), e.get("size"))]
+            missing = []
+            for value, size in items:
+                p = Path(value)
+                if not p.is_absolute():
+                    if not (ROOT / p).exists() and p.parts[:1] != ("models",) and e.get("model_dir"):
+                        p = Path(e["model_dir"]) / p
+                    if not p.is_absolute():
+                        p = ROOT / p
+                if not p.is_file() or (size is not None and p.stat().st_size != size):
+                    missing.append(str(p))
+            row("model " + str(e.get("name", e.get("id", "?"))), not missing,
+                "READY" if not missing else "MISSING " + ", ".join(missing))
     else:
         for rel in port.TEXT_FILES.values():
             row("model " + Path(rel).name, (ROOT / "models" / rel).is_file())
@@ -134,6 +178,36 @@ def download_deps():
     return 0 if not fails else 1
 
 
+def install_app_bundle(desktop, command_path):
+    """Create 'AI Menu (macOS Intel x86-64).app' on Desktop with Vagabrain icon.icns.
+
+    The .command shortcut stays; the .app is the icon-bearing entry.
+    """
+    import shutil as _sh
+    app = desktop / "AI Menu (macOS Intel x86-64).app"
+    macos = app / "Contents" / "MacOS"
+    resources = app / "Contents" / "Resources"
+    macos.mkdir(parents=True, exist_ok=True)
+    resources.mkdir(parents=True, exist_ok=True)
+    icns = ROOT / "icon.icns"
+    if icns.is_file():
+        _sh.copyfile(icns, resources / "icon.icns")
+    plist = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<plist version="1.0"><dict>'
+        '<key>CFBundleName</key><string>AI Menu (macOS Intel x86-64)</string>'
+        '<key>CFBundleExecutable</key><string>AI Menu</string>'
+        '<key>CFBundleIconFile</key><string>icon</string>'
+        '<key>CFBundlePackageType</key><string>APPL</string>'
+        '</dict></plist>\n')
+    (app / "Contents" / "Info.plist").write_text(plist, encoding="utf-8")
+    exe = macos / "AI Menu"
+    exe.write_text('#!/bin/sh\nexec /bin/sh "%s"\n' % command_path, encoding="utf-8")
+    exe.chmod(0o755)
+    print("app bundle installed:", app)
+    return app
+
+
 def install_shortcut():
     desktop = Path.home() / "Desktop"
     desktop.mkdir(parents=True, exist_ok=True)
@@ -141,6 +215,7 @@ def install_shortcut():
     if PORTABLE:
         target.write_text("#!/bin/sh\nexport AI_ROOT=\"%s\"\nexec python3 \"%s/mac/ai-mac.py\"\n" % (ROOT, ROOT), encoding="utf-8")
         target.chmod(0o755)
+        install_app_bundle(desktop, target)
         print("shortcut installed:", target, "-> portable menu in", ROOT)
         print("NOTE: if the USB path changes, re-run firstrun or open mac/ai-mac.py in the program folder.")
         return 0
@@ -148,6 +223,7 @@ def install_shortcut():
     boot = local_boot if local_boot.is_file() else ROOT / "mac/bootstrap-ai-mac.command"
     target.write_text("#!/bin/sh\nexec /bin/sh \"%s\" --no-firstrun\n" % boot, encoding="utf-8")
     target.chmod(0o755)
+    install_app_bundle(desktop, target)
     print("shortcut installed:", target, "->", boot)
     return 0
 
@@ -183,6 +259,16 @@ def wizard():
         mark_done()
     return 0 if not bad else 1
 
+
+def compiler_local_copy():
+    """Resident compiler: copy small model to host localai (SHA-verified)."""
+    try:
+        import instruction_compiler as compiler
+        if compiler.model_available():
+            path = compiler.effective_model_path()
+            print(" [compiler] local copy:", path)
+    except Exception as e:
+        print(" [compiler] local copy skipped:", e)
 
 def main():
     parser = argparse.ArgumentParser()
@@ -230,7 +316,9 @@ def main():
         return 0
     if args.wizard or (not args.check and not args.full and sys.stdin.isatty()):
         return wizard()
-    if args.full: storage.ensure()
+    if args.full:
+        storage.ensure()
+        compiler_local_copy()
     rc = check()
     if args.full and rc == 0:
         mark_done()

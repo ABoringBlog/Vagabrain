@@ -69,7 +69,20 @@ def required_path(rel):
 
 def custom_key(entry): return 'custom:'+entry['id']
 def custom_files(entry):
-    return [entry[k] for k in ('path','t5xxl','clip_l','vae','llm') if entry.get(k)]
+    files=[entry[k] for k in ('path','t5xxl','clip_l','vae','llm') if entry.get(k)]
+    # Multi-file (e.g. video) entries list every component in files[];
+    # paths are ROOT-relative, with model-folder-relative accepted too.
+    base=entry.get('model_dir') or (str(Path(entry['path']).parent) if entry.get('path') else '')
+    for item in entry.get('files') or []:
+        value=item.get('path') if isinstance(item,dict) else None
+        if not value:
+            continue
+        p=Path(value)
+        if not p.is_absolute() and not (ROOT/p).exists() and p.parts[:1]!=('models',) and base:
+            value=str(Path(base)/p)
+        if value not in files:
+            files.append(value)
+    return files
 
 def candidates():
     rows=[(k,name) for k,(name,_) in BUILTINS.items() if visible(k)]

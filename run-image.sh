@@ -1,6 +1,6 @@
 #!/bin/bash
 # Image generation via stable-diffusion.cpp (CPU). Usage: run-image.sh <max|balanced|fast|chroma|lustify|pixelwave|bigasp|pony> "prompt" [W] [H] [steps]
-# Optional env: IMAGE_SEED=<int> IMAGE_NEGATIVE=<text> IMAGE_DRY_RUN=1 (print sd-cli command only)
+# Optional env: IMAGE_SEED=<int> IMAGE_NEGATIVE=<text> IMAGE_CFG=<float, replaces tier cfg> IMAGE_DRY_RUN=1 (print sd-cli command only)
 # IMAGE_UPSCALE=1: after a successful generation, also run the ESRGAN upscaler
 # (IMAGE_UPSCALE_FACTOR=2|4|8|16, default 4).
 # Standalone upscale: run-image.sh upscale <input.png> [output.png] [factor]
@@ -30,6 +30,9 @@ if [[ -z "${IMAGE_DRY_RUN:-}" ]]; then {
   echo "prompt: $prompt"
 } >>"$log" 2>/dev/null || true; fi
 negative="${IMAGE_NEGATIVE:-bad hands, bad anatomy, ugly, deformed, blurry}"
+if [[ -n "${IMAGE_CFG:-}" ]] && ! python3 -c 'import os,sys; v=float(os.environ["IMAGE_CFG"]); sys.exit(0 if 0 < v <= 100 else 1)' 2>/dev/null; then
+  echo "FAILED: IMAGE_CFG must be a number >0 and <=100 (got: $IMAGE_CFG)"; exit 2
+fi
 UPSCALE_MODEL="$ROOT/models/upscaler/4x-UltraSharp.pth"
 thread_opt=()
 thread_count="$detected_threads"
@@ -38,6 +41,30 @@ if [[ "$thread_count" =~ ^[1-9][0-9]*$ ]]; then
   thread_opt=(--threads "$thread_count")
   [[ -n "${IMAGE_DRY_RUN:-}" ]] || echo "CPU threads: $thread_count" >>"$log"
 fi
+# Threads bounded by the effective memory budget (one per 256MiB,
+# never above CPU count): IMAGE_THREADS/detected counts are honoured
+# only within that bound, so a 1GB cap cannot be blown by thread
+# workspace. memory_cap.py is standalone; awk env-cap clamp is the
+# last resort when even it fails.
+bounded_thread_opt() {
+  local bounded=()
+  read -r -a bounded <<< "$(python3 -B "$ROOT/memory_cap.py" --bounded-threads --settings "$LOCALAI_DIR/config/memory-settings.json" 2>/dev/null)" || true
+  if [[ ${#bounded[@]} -eq 2 && "${bounded[0]}" == "--threads" && "${bounded[1]}" =~ ^[1-9][0-9]*$ ]]; then
+    thread_opt=("${bounded[@]}")
+    return 0
+  fi
+  if [[ -n "${IMAGE_MEMORY_BUDGET_GB:-}" && "$thread_count" =~ ^[1-9][0-9]*$ ]]; then
+    local limit
+    limit="$(printf '%s' "$IMAGE_MEMORY_BUDGET_GB" | awk '{v=tolower($0); sub(/(gib|gb|g)[[:space:]]*$/,"",v); if (v ~ /^[0-9]*\.?[0-9]+$/ && v+0>0 && v+0<=1024) {n=int(v*4); if (n<1) n=1; print n}}')"
+    if [[ "$limit" =~ ^[1-9][0-9]*$ && "$thread_count" -gt "$limit" ]]; then
+      thread_opt=(--threads "$limit")
+      return 0
+    fi
+  fi
+  # Unknown budget (memory_cap failed, no readable env cap):
+  # fail closed to one thread instead of the detected count.
+  thread_opt=(--threads 1)
+}
 run_upscale() {
   local in="$1" out_up="$2" factor="${3:-4}" repeats half=0
   case "$factor" in
@@ -51,8 +78,23 @@ run_upscale() {
   local sd_out="$out_up"
   [[ $half -eq 1 ]] && sd_out="${out_up%.png}-tmp.png"
   echo "Upscaling ${factor}x: $in -> $out_up"
+  # Menu-G cap bound: missing --max-ram is unbounded in sd.cpp, so an
+  # unbounded upscale would silently lift the cap generation honours.
+  local upscale_mem_args=(--params-backend disk)
+  local max_ram_args=()
+  read -r -a max_ram_args <<< "$(python3 -B "$ROOT/memory_cap.py" --fallback-max-ram --settings "$LOCALAI_DIR/config/memory-settings.json" 2>/dev/null)" || true
+  if [[ ${#max_ram_args[@]} -eq 0 && -n "${IMAGE_MEMORY_BUDGET_GB:-}" ]]; then
+    local cap_gib
+    cap_gib="$(printf '%s' "$IMAGE_MEMORY_BUDGET_GB" | awk '{v=tolower($0); sub(/(gib|gb|g)[[:space:]]*$/,"",v); if (v ~ /^[0-9]*\.?[0-9]+$/ && v+0>0 && v+0<=1024) {b=v*1073741824; r=b/12; if (r<50331648) r=50331648; if (r>100663296) r=100663296; if (r>b/2) r=b/2; m=int((b-r)/1073741824*1000)/1000; if (m<0.001) m=0.001; printf "%.3f", m}}')"
+    [[ -n "$cap_gib" ]] && max_ram_args=(--max-ram "$cap_gib")
+  fi
+  # No readable cap at all: fail closed at the planner floor
+  # instead of unbounded (missing --max-ram in sd.cpp).
+  [[ ${#max_ram_args[@]} -eq 0 ]] && max_ram_args=(--max-ram 0.001)
+  upscale_mem_args+=("${max_ram_args[@]}")
+  bounded_thread_opt
   run_sd "$SD" -M upscale -i "$in" --upscale-model "$UPSCALE_MODEL" \
-    --upscale-repeats "$repeats" --upscale-tile-size 128 "${mmap_args[@]}" -o "$sd_out"
+    --upscale-repeats "$repeats" --upscale-tile-size 128 "${upscale_mem_args[@]}" "${mmap_args[@]}" -o "$sd_out"
   local urc=$?
   if [[ -n "${IMAGE_DRY_RUN:-}" ]]; then
     [[ $half -eq 1 ]] && echo "DRY-RUN: python3 $ROOT/png_half.py $sd_out $out_up"
@@ -69,10 +111,35 @@ run_upscale() {
   return $urc
 }
 mmap_args=()
-if python3 -c 'import json,os,sys; d=json.load(open(sys.argv[1])) if os.path.exists(sys.argv[1]) else {}; sys.exit(0 if d.get("mmap",True) else 1)' "$LOCALAI_DIR/config/memory-settings.json" 2>/dev/null; then mmap_args=(--mmap); fi
+mmap_enabled=0
+if python3 -c 'import json,os,sys; d=json.load(open(sys.argv[1])) if os.path.exists(sys.argv[1]) else {}; sys.exit(0 if d.get("mmap",True) else 1)' "$LOCALAI_DIR/config/memory-settings.json" 2>/dev/null; then mmap_args=(--mmap); mmap_enabled=1; fi
+# Extreme-memory planner (parity with portable_image_runner.py): placement/
+# budget/tiling args from the actual machine + model files, replacing the
+# fixed placement flags. Any planner failure falls back to exact
+# segmented VAE flags (never blend tiling) so the menu never breaks.
+planner_args=()
+compute_planner_args() {
+  local plan_steps="$1" encoded; shift
+  planner_args=()
+  # JSON format preserves paths containing spaces. A planner refusal
+  # (bounded 1/2GiB plan infeasible) must reach the caller: exit 2,
+  # never degrade into an unbounded fallback run.
+  encoded=$(python3 -B "$ROOT/runner_integration.py" --root "$ROOT" --tier "$tier" --width "$W" --height "$H" --steps "$plan_steps" --mmap "$mmap_enabled" --format json -- "$@") || exit 2
+  mapfile -d '' -t planner_args < <(python3 -c 'import json,sys; sys.stdout.buffer.write(b"".join(v.encode()+bytes(1) for v in json.load(sys.stdin)))' <<< "$encoded")
+  [[ ${#planner_args[@]} -gt 0 ]] || exit 2
+  # Planner --threads supersedes thread_opt.
+  local tok
+  for tok in "${planner_args[@]}"; do
+    if [[ "$tok" == "--threads" ]]; then thread_opt=(); break; fi
+  done
+}
 if [[ -z "${IMAGE_DRY_RUN:-}" ]]; then python3 "$ROOT/firstrun.py" --ensure-swap >/dev/null 2>&1 || true; fi
 extra=()
 [[ -n "${IMAGE_SEED:-}" ]] && extra+=(--seed "$IMAGE_SEED")
+if [[ -n "${IMAGE_INIT_IMG:-}" ]]; then
+  if [[ -z "${IMAGE_DRY_RUN:-}" && ! -f "$IMAGE_INIT_IMG" ]]; then echo "FAILED init image missing: $IMAGE_INIT_IMG"; exit 1; fi
+  extra+=(--init-img "$IMAGE_INIT_IMG" --strength "${IMAGE_STRENGTH:-0.75}")
+fi
 run_sd() {
   local sd_bin="$1"
   shift
@@ -109,64 +176,72 @@ fi
 case "$tier" in
   max)
     steps="${5:-20}"
+    compute_planner_args "$steps" --diffusion-model models/flux1-dev/flux1-dev-Q5_K_S.gguf --t5xxl models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf --clip_l models/flux1-dev/clip_l.safetensors --vae models/flux1-dev/ae.safetensors --cfg-scale "${IMAGE_CFG:-1.0}" --guidance 3.5
     run_sd "$SD" --diffusion-model "$ROOT/models/flux1-dev/flux1-dev-Q5_K_S.gguf" \
       --t5xxl "$ROOT/models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf" \
       --clip_l "$ROOT/models/flux1-dev/clip_l.safetensors" \
       --vae "$ROOT/models/flux1-dev/ae.safetensors" \
-      -p "$prompt" -n "$negative" -W "$W" -H "$H" --steps "$steps" --cfg-scale 1.0 --guidance 3.5 \
-      --params-backend disk "${mmap_args[@]}" --vae-tiling "${extra[@]}" -o "$out" ;;
+      -p "$prompt" -n "$negative" -W "$W" -H "$H" --steps "$steps" --cfg-scale "${IMAGE_CFG:-1.0}" --guidance 3.5 \
+      "${planner_args[@]}" "${extra[@]}" -o "$out" ;;
   balanced)
     steps="${5:-28}"
+    compute_planner_args "$steps" -m models/realvisxl-v5/RealVisXL_V5.0_fp16.safetensors --cfg-scale "${IMAGE_CFG:-5.0}" --type q8_0
     run_sd "$SD" -m "$ROOT/models/realvisxl-v5/RealVisXL_V5.0_fp16.safetensors" \
       -p "$prompt" -n "$negative" \
-      -W "$W" -H "$H" --steps "$steps" --cfg-scale 5.0 --type q8_0 \
-      --params-backend disk "${mmap_args[@]}" --vae-tiling "${extra[@]}" -o "$out" ;;
+      -W "$W" -H "$H" --steps "$steps" --cfg-scale "${IMAGE_CFG:-5.0}" --type q8_0 \
+      "${planner_args[@]}" "${extra[@]}" -o "$out" ;;
   fast)
     steps="${5:-6}"
+    compute_planner_args "$steps" -m models/realvisxl-lightning/RealVisXL_V5.0_Lightning_fp16.safetensors --cfg-scale "${IMAGE_CFG:-1.5}" --type q8_0
     run_sd "$SD" -m "$ROOT/models/realvisxl-lightning/RealVisXL_V5.0_Lightning_fp16.safetensors" \
       -p "$prompt" -n "$negative" \
-      -W "$W" -H "$H" --steps "$steps" --cfg-scale 1.5 --type q8_0 \
-      --params-backend disk "${mmap_args[@]}" --vae-tiling "${extra[@]}" -o "$out" ;;
+      -W "$W" -H "$H" --steps "$steps" --cfg-scale "${IMAGE_CFG:-1.5}" --type q8_0 \
+      "${planner_args[@]}" "${extra[@]}" -o "$out" ;;
   chroma)
     steps="${5:-40}"
+    compute_planner_args "$steps" --diffusion-model models/chroma1-hd/Chroma1-HD-Q8_0.gguf --t5xxl models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf --vae models/flux1-dev/ae.safetensors --cfg-scale "${IMAGE_CFG:-3.0}"
     run_sd "$SD" --diffusion-model "$ROOT/models/chroma1-hd/Chroma1-HD-Q8_0.gguf" \
       --t5xxl "$ROOT/models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf" \
       --vae "$ROOT/models/flux1-dev/ae.safetensors" \
       -p "$prompt" -n "$negative" -W "$W" -H "$H" --steps "$steps" \
-      --cfg-scale 3.0 --sampling-method euler --scheduler beta \
+      --cfg-scale "${IMAGE_CFG:-3.0}" --sampling-method euler --scheduler beta \
       --extra-sample-args alpha=0.45,beta=0.45 \
-      --params-backend disk "${mmap_args[@]}" --vae-tiling "${extra[@]}" -o "$out" ;;
+      "${planner_args[@]}" "${extra[@]}" -o "$out" ;;
   lustify)
     steps="${5:-8}"
+    compute_planner_args "$steps" --diffusion-model models/lustify/lustify-v10-krea-turbo-int8_convrot.safetensors --llm models/lustify/Qwen3VL-4B-Instruct-Q8_0.gguf --vae models/lustify/wan_2.1_vae.safetensors --cfg-scale "${IMAGE_CFG:-1.0}"
     run_sd "$SD" --diffusion-model "$ROOT/models/lustify/lustify-v10-krea-turbo-int8_convrot.safetensors" \
       --llm "$ROOT/models/lustify/Qwen3VL-4B-Instruct-Q8_0.gguf" \
       --vae "$ROOT/models/lustify/wan_2.1_vae.safetensors" \
       -p "$prompt" -n "$negative" -W "$W" -H "$H" --steps "$steps" \
-      --cfg-scale 1.0 --sampling-method euler --scheduler simple --flow-shift 1.15 \
-      --params-backend disk "${mmap_args[@]}" --vae-tiling "${extra[@]}" -o "$out" ;;
+      --cfg-scale "${IMAGE_CFG:-1.0}" --sampling-method euler --scheduler simple --flow-shift 1.15 \
+      "${planner_args[@]}" "${extra[@]}" -o "$out" ;;
   pixelwave)
     steps="${5:-4}"
+    compute_planner_args "$steps" --diffusion-model models/pixelwave/pixelwave_flux1_schnell_04_Q8_0.gguf --t5xxl models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf --clip_l models/flux1-dev/clip_l.safetensors --vae models/flux1-dev/ae.safetensors --cfg-scale "${IMAGE_CFG:-1.0}"
     run_sd "$SD" --diffusion-model "$ROOT/models/pixelwave/pixelwave_flux1_schnell_04_Q8_0.gguf" \
       --t5xxl "$ROOT/models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf" \
       --clip_l "$ROOT/models/flux1-dev/clip_l.safetensors" \
       --vae "$ROOT/models/flux1-dev/ae.safetensors" \
       -p "$prompt" -n "$negative" -W "$W" -H "$H" --steps "$steps" \
-      --cfg-scale 1.0 --sampling-method euler --scheduler flux \
-      --params-backend disk "${mmap_args[@]}" --vae-tiling "${extra[@]}" -o "$out" ;;
+      --cfg-scale "${IMAGE_CFG:-1.0}" --sampling-method euler --scheduler flux \
+      "${planner_args[@]}" "${extra[@]}" -o "$out" ;;
   bigasp)
     steps="${5:-20}"
+    compute_planner_args "$steps" --diffusion-model models/bigasp-3/3fph2juh_flux2klein9b.safetensors --llm models/bigasp-3/Qwen3-8B-Q8_0.gguf --vae models/bigasp-3/flux2-vae.safetensors --cfg-scale "${IMAGE_CFG:-4.0}"
     run_sd "$SD" --diffusion-model "$ROOT/models/bigasp-3/3fph2juh_flux2klein9b.safetensors" \
       --llm "$ROOT/models/bigasp-3/Qwen3-8B-Q8_0.gguf" \
       --vae "$ROOT/models/bigasp-3/flux2-vae.safetensors" \
       -p "$prompt" -n "$negative" -W "$W" -H "$H" --steps "$steps" \
-      --cfg-scale 4.0 --sampling-method euler --scheduler flux2 \
-      --params-backend disk "${mmap_args[@]}" --vae-tiling "${extra[@]}" -o "$out" ;;
+      --cfg-scale "${IMAGE_CFG:-4.0}" --sampling-method euler --scheduler flux2 \
+      "${planner_args[@]}" "${extra[@]}" -o "$out" ;;
   pony)
     steps="${5:-30}"
+    compute_planner_args "$steps" -m models/cyberrealistic-pony/cyberrealisticPony_v180Coreshift-fp32.safetensors --cfg-scale "${IMAGE_CFG:-5.0}"
     run_sd "$SD" -m "$ROOT/models/cyberrealistic-pony/cyberrealisticPony_v180Coreshift-fp32.safetensors" \
       -p "$prompt" -n "$negative" -W "$W" -H "$H" --steps "$steps" \
-      --cfg-scale 5.0 --clip-skip 2 --sampling-method dpm++2m --scheduler karras \
-      --params-backend disk "${mmap_args[@]}" --vae-tiling "${extra[@]}" -o "$out" ;;
+      --cfg-scale "${IMAGE_CFG:-5.0}" --clip-skip 2 --sampling-method dpm++2m --scheduler karras \
+      "${planner_args[@]}" "${extra[@]}" -o "$out" ;;
   *) echo "Usage: $0 <max|balanced|fast|chroma|lustify|pixelwave|bigasp|pony> \"prompt\" [W] [H] [steps]" >&2; exit 2;;
 esac
 rc=$?

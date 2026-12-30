@@ -4,8 +4,10 @@
 import json, os, shutil, subprocess, sys
 from pathlib import Path
 import portable_runtime as port
+import memory_cap
 import local_storage as storage
 import model_admin as admin
+import ui_text
 ROOT=Path(__file__).resolve().parent
 PORTABLE=(ROOT/"config/portable.json").is_file()
 try:
@@ -14,7 +16,8 @@ except ImportError:
     msvcrt=None
 TEXT=[("Qwen3.6-35B-A3B","35B / 3B active   Q4_K_M","fast"),("Qwen3.8 Flash-Next","Flash-Next        Q3_K_M","balanced"),("Qwen3.5-397B-A17B Opus","397B / 17B active Q3_K_M","max")]
 IMG=[("FLUX.1 dev Q5 (max quality, slow)","20 steps | best quality","max"),("RealVisXL V5 (balanced)","28 steps | photoreal main","balanced"),("RealVisXL Lightning (fast)","6 steps | quick draft","fast"),("Chroma1-HD Q8_0","40 steps | Chroma","chroma"),("Lustify v10 Krea 2 Turbo INT8","8 steps | Krea2","lustify"),("PixelWave FLUX.1-schnell 04 Q8_0","4 steps | FLUX.1","pixelwave"),("bigASP 3 FLUX.2 Klein 9B","20 steps | FLUX.2","bigasp"),("CyberRealistic Pony v18 CoreShift FP32","30 steps | Pony","pony")]
-ZH={"MENU":"菜单","TEXT MODELS":"文本模型","IMAGE MODELS":"图像模型","IMAGE UPSCALER":"图像放大","Deployment: VERIFIED":"部署状态：校验通过","Storage:":"存储：","free":"可用","total":"总计","READY":"就绪","NOT INSTALLED":"未安装","Exclusive mode (pause NAS services for AI)":"独占模式（暂停 NAS 服务给 AI）","Auto swap (RAM-sized pagefile)":"自动 swap（按内存算 pagefile）","mmap (all text/image/upscale models)":"mmap（全部文本/图像/放大模型）","Stop inference and safely unmount AI disk":"停止推理并安全卸载 AI 分区","Exit menu":"退出菜单","Change launch password":"修改启动密码","First-run setup / dependencies":"首次部署 / 依赖安装","Interface Language":"界面语言","UP/DOWN Navigate  ENTER Select  1-14 Quick select  E/S/M/P/F/L/Q":"↑↓ 选择  回车 确认  1-14 快速选择  E 独占 S swap M mmap P 密码 F 首次部署 L 语言 Q 退出","ON":"开","OFF":"关","NOT SET":"未设置"}
+ZH={"MENU":"菜单","TEXT MODELS":"文本模型","IMAGE MODELS":"图像模型","IMAGE UPSCALER":"图像放大","Deployment: VERIFIED":"部署状态：校验通过","Storage:":"存储：","free":"可用","total":"总计","READY":"就绪","NOT INSTALLED":"未安装","Exclusive mode (pause NAS services for AI)":"独占模式（暂停 NAS 服务给 AI）","Auto swap (RAM-sized pagefile)":"自动 swap（按内存算 pagefile）","mmap (all text/image/upscale/video models)":"mmap（全部文本/图像/放大/视频模型）","Memory cap (image models max RAM)":"最高内存占用（图像模型）","AUTO":"自动","Stop inference and safely unmount AI disk":"停止推理并安全卸载 AI 分区","Exit menu":"退出菜单","Change launch password":"修改启动密码","First-run setup / dependencies":"首次部署 / 依赖安装","Interface Language":"界面语言","K  Skills (prompt skills for text chat)":"K  Skills（文本对话提示词技能）","C  Compiler resident (small model + skills)":"C  编译器常驻（小模型 + skills）","A  Desktop control (local agent)":"A  桌面控制（本地 agent）",
+           "UP/DOWN Navigate  ENTER Select  1-14 Quick select  E/S/M/P/F/L/Q":"↑↓ 选择  回车 确认  1-14 快速选择  E 独占 S swap M mmap P 密码 F 首次部署 L 语言 Q 退出","ON":"开","OFF":"关","NOT SET":"未设置"}
 def safe_write_text(p,text):
     # Pengwin/WinFsp: opening an existing partition file with 'w' (truncate)
     # fails with Errno 22. Write a fresh unique temp file, then os.replace
@@ -50,8 +53,8 @@ def save_lang(v):
     d["ui"]=v; safe_write_text(p,json.dumps(d,ensure_ascii=False))
 ZH.update({"DEPLOYED MODELS":"已部署模型","No models deployed yet - use D to deploy a model":"尚未部署模型 - 按 D 部署新模型","Deployment: PORTABLE (deployed models only)":"部署状态：便携版（仅已部署模型）","Stop inference":"停止推理","CUSTOM MODELS":"已部署模型"})
 ZH.update({"Import host storage ZIP":"导入主机数据 ZIP", "Export host storage ZIP":"导出主机数据 ZIP",
-           "Deploy new model":"部署新模型", "Delete model":"删除模型",
-           "UP/DOWN Navigate  ENTER Select  1-14 Quick select  D/R/E/S/M/P/F/L/I/X/Q":"↑↓ 选择  回车 确认  1-14 快速选择  D 部署 R 删除 E 独占 S swap M mmap P 密码 F 首次部署 L 语言 I 导入 X 导出 Q 退出"})
+           "Deploy new model":"部署新模型", "Delete model":"删除模型", "K  Skills (prompt skills for text chat)":"K  Skills（文本对话提示词技能）","C  Compiler resident (small model + skills)":"C  编译器常驻（小模型 + skills）",
+           "UP/DOWN Navigate  ENTER Select  1-14 Quick select":"↑↓ 选择  回车 确认  1-14 快速选择","D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q":"D 部署  R 删除  E 独占 S swap M mmap G 内存上限 K Skills C 编译器常驻 A 桌面控制  P 密码 F 首次部署 L 语言 I 导入 X 导出 Q 退出"})
 def builtin_key(i):
     return TEXT[i][2] if i<3 else 'image:'+IMG[i-3][2] if i<11 else 'upscale'
 def visible_indices(): return [] if PORTABLE else [i for i in range(12) if admin.visible(builtin_key(i))]
@@ -59,21 +62,17 @@ def t(s):
     if lang()!="zh": return s
     for k in sorted(ZH,key=len,reverse=True): s=s.replace(k,ZH[k])
     return s
-def _w(c): return 2 if ord(c)>0x2e7f else 1
+def _w(c): return ui_text.char_width(c)
 def clip(s,n):
-    # Single line, display-width aware, ellipsis when truncated.
-    s=str(s).replace("\n"," ").replace("\r"," ")
-    if sum(_w(c) for c in s)<=n: return s
-    out=""; used=0
-    for c in s:
-        if used+_w(c)>max(0,n-1): break
-        out+=c; used+=_w(c)
-    return out+"\u2026"
-def pad(s,n=72):
-    s=clip(s,n)
-    return s+" "*max(0,n-sum(_w(c) for c in s))
-def row(s=""): print("| "+pad(t(s))+" |")
-def line(): print("+"+"-"*74+"+")
+    # Single line, display-width aware, visible ellipsis when truncated.
+    return ui_text.clip_ellipsis(s,n)
+def pad(s,n=None):
+    return ui_text.pad(s,ui_text.menu_inner_width() if n is None else n)
+def row(s=""):
+    # Wrap long rows inside the box (hanging indent); never truncate.
+    inner=ui_text.menu_inner_width()
+    for text in ui_text.box_lines(t(s),inner): print("| "+text+" |")
+def line(): print("+"+"-"*(ui_text.menu_inner_width()+2)+"+")
 def settings(): return port.settings()
 SETUP_DONE=Path(os.environ.get("LOCALAPPDATA",str(Path.home())))/"ai-win-runtime/setup-done"
 def mark_setup_done():
@@ -113,7 +112,7 @@ def wizard():
         print(("> " if idx==0 else "  ")+f"Interface Language: {'Chinese (Default)' if cur=='zh' else 'English'}")
         cols=shutil.get_terminal_size((80,24)).columns
         for i,l in enumerate(labels,1):
-            print(clip(("> " if idx==i else "  ")+("[x] " if checks[i-1] else "[ ] ")+l,max(20,cols-1)))
+            for text in ui_text.wrap_text(("> " if idx==i else "  ")+("[x] " if checks[i-1] else "[ ] ")+l,max(20,cols-1),subsequent_indent="      "): print(text)
         print("\nUp/Down: Move   Space: Toggle   Enter: Apply   S: Skip   Esc: Exit")
         k=read_key()
         if k=="up": idx=(idx+7)%8
@@ -171,7 +170,7 @@ def render(sel,msg=""):
         if rows:
             row("DEPLOYED MODELS")
             for j,(ident,kind,name,state) in enumerate(rows):
-                row(("> " if sel==25+j else "  ")+f"{j+1}  {name[:52]}")
+                row(("> " if sel==27+j else "  ")+f"{j+1}  {name}")
                 row(f"      {kind}  |  {state}")
         else:
             row("No models deployed yet - use D to deploy a model")
@@ -189,15 +188,18 @@ def render(sel,msg=""):
         if rows:
             line(); row("CUSTOM MODELS")
             for j,(ident,kind,name,state) in enumerate(rows):
-                row(("> " if sel==25+j else "  ")+f"C{j+1}  {name[:52]}")
+                row(("> " if sel==27+j else "  ")+f"C{j+1}  {name}")
                 row(f"      {kind}  |  {state}")
         line(); row("IMAGE UPSCALER")
         if admin.visible('upscale'): row(("> " if sel==11 else "  ")+"12  Image upscaler 4x-UltraSharp (single / batch)  |  READY")
         line()
-    items=[(21,"D  Deploy new model")]+([(1000,"R  Delete model")] if (rows or not PORTABLE) else [])+[(12,f"E  Exclusive mode (pause NAS services for AI)  |  OFF"),(17,f"S  Auto swap ({"RAM-sized pagefile" if port.WINDOWS else "system managed"})  |  {'ON' if st.get('auto_swap',True) else 'OFF'}"),(18,f"M  mmap (all text/image/upscale models)  |  {'ON' if st.get('mmap',True) else 'OFF'}"),(13,"13  Stop inference" if PORTABLE else "13  Stop inference and safely unmount AI disk"),(19,"F  First-run setup / dependencies"),(20,f"L  Interface Language  |  {'Chinese' if lang()=='zh' else 'English'}"),(23,"I  Import host storage ZIP"),(24,"X  Export host storage ZIP"),(15,"Q  Exit menu"),(16,f"P  Change launch password  |  {pw_state()}")]
+    swap_label="RAM-sized pagefile" if port.WINDOWS else "system managed"
+    items=[(21,"D  Deploy new model")]+([(1000,"R  Delete model")] if (rows or not PORTABLE) else [])+[(12,f"E  Exclusive mode (pause NAS services for AI)  |  OFF"),(17,f"S  Auto swap ({swap_label})  |  {'ON' if st.get('auto_swap',True) else 'OFF'}"),(18,f"M  mmap (all text/image/upscale/video models)  |  {'ON' if st.get('mmap',True) else 'OFF'}"),(25,f"G  Memory cap (image models max RAM)  |  {memory_cap.format_cap(memory_cap.load_cap_gb())}"),(26,"K  Skills (prompt skills for text chat)"),(1001,"C  Compiler resident (small model + skills)"),(1002,"A  Desktop control (local agent)"),(13,"13  Stop inference" if PORTABLE else "13  Stop inference and safely unmount AI disk"),(19,"F  First-run setup / dependencies"),(20,f"L  Interface Language  |  {'Chinese' if lang()=='zh' else 'English'}"),(23,"I  Import host storage ZIP"),(24,"X  Export host storage ZIP"),(15,"Q  Exit menu"),(16,f"P  Change launch password  |  {pw_state()}")]
     for i,s in items: row(("> " if sel==i else "  ")+s)
-    line(); row("UP/DOWN Navigate  ENTER Select  1-14 Quick select  D/R/E/S/M/P/F/L/I/X/Q"); line()
-    if msg: print("\n"+t(msg))
+    line(); row("UP/DOWN Navigate  ENTER Select  1-14 Quick select"); row("D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q"); line()
+    if msg:
+        print()
+        for text in ui_text.wrap_text(t(msg),max(20,ui_text.terminal_columns()-1)): print(text)
     return [i for i,_ in items]
 def custom_rows():
     p=subprocess.run([sys.executable,"-B",str(ROOT/"deploy-model.py"),"--list"],capture_output=True,text=True)
@@ -205,13 +207,13 @@ def custom_rows():
         return []
     rows=[line.split("\t",3) for line in p.stdout.splitlines() if line.count("\t")==3]
     if PORTABLE:
-        rank={"text":0,"image":1,"upscale":2}
-        rows.sort(key=lambda r: rank.get(r[1],3))
+        rank={"text":0,"image":1,"upscale":2,"video":3}
+        rows.sort(key=lambda r: rank.get(r[1],4))
     return rows
 
 def custom_action(sel):
     rows=custom_rows()
-    idx=sel-25
+    idx=sel-27
     if not 0<=idx<len(rows): return 0
     ident,kind,name,state=rows[idx]
     if state!="READY":
@@ -220,12 +222,19 @@ def custom_action(sel):
     if kind=="text": return run([str(ROOT/"chat.py"),"custom:"+ident])
     if kind=="image": return run([str(ROOT/"image_chat.py"),"custom:"+ident])
     if kind=="upscale": return run([str(ROOT/"upscale_chat.py")],env=dict(os.environ,AI_CUSTOM_UPSCALE_ID=ident))
+    if kind=="video": return run([str(ROOT/"deploy-model.py"),"--launch",ident])
     print("This model type has no launch engine. Re-register with a supported type.")
     input("Enter..."); return 2
 
 def act(sel):
     if sel==1000: return admin.interactive(lang())
-    if sel>=25: return custom_action(sel)
+    if sel==1001:
+        import instruction_compiler; instruction_compiler.interactive(lang()); return 0
+    if sel==1002:
+        import desktop_agent; desktop_agent.interactive(lang()); return 0
+    if sel==26:
+        import skills as skillmod; skillmod.interactive(lang()); return 0
+    if sel>=27: return custom_action(sel)
     if sel==23: return storage.interactive("import",lang())
     if sel==24: return storage.interactive("export",lang())
     if sel==21: return run([str(ROOT/"deploy-model.py"),"--lang",lang()])
@@ -241,20 +250,22 @@ def act(sel):
         return 0
     if sel==18:
         v="off" if settings().get("mmap",True) else "on"; return firstrun("--set-mmap",v)
+    if sel==25:
+        memory_cap.interactive_choose(lang()); input("Enter..."); return 0
     if sel==13: print("No inference is running from the menu." if PORTABLE else "Close menu, then stop Pengwin to unmount."); input("Enter..."); return 0
     if sel==19: wizard(); return 0
     if sel==20: save_lang("en" if lang()=="zh" else "zh"); return 0
     if sel==16: return firstrun("--password-set")
     return 0
 def main():
-    if "--preview" in sys.argv: render(25 if (PORTABLE and custom_rows()) else 21 if PORTABLE else 0); return 0
+    if "--preview" in sys.argv: render(27 if (PORTABLE and custom_rows()) else 21 if PORTABLE else 0); return 0
     if "--dry-run-launch" in sys.argv:
         for i in visible_indices():
             script="chat.py" if i<3 else "image_chat.py" if i<11 else "upscale_chat.py"
             key=TEXT[i][2] if i<3 else IMG[i-3][2] if i<11 else ""
             print("%d -> %s %s"%(i+1,script,key))
         for ident,kind,name,state in custom_rows():
-            print("custom %s -> %s"%(ident,{"text":"chat.py","image":"image_chat.py","upscale":"upscale_chat.py"}.get(kind,"unsupported")))
+            print("custom %s -> %s"%(ident,{"text":"chat.py","image":"image_chat.py","upscale":"upscale_chat.py","video":"deploy-model.py --launch"}.get(kind,"unsupported")))
         return 0
     if "--wizard" in sys.argv: wizard(); return 0
     if (storage.path("config/password.json")).exists():
@@ -262,9 +273,9 @@ def main():
     if not setup_done():
         wizard()  # marks setup-done on completion; Esc leaves it unset
     if firstrun("--menu-check")!=0: print("First-run check reported problems. Entering menu anyway.")
-    order=visible_indices()+list(range(25,25+len(custom_rows())))+[21]+([1000] if (custom_rows() or not PORTABLE) else [])+[12,17,18,13,19,20,16,23,24,15]; pos=0; msg=""
+    order=visible_indices()+list(range(27,27+len(custom_rows())))+[21]+([1000] if (custom_rows() or not PORTABLE) else [])+[12,17,18,25,26,1001,1002,13,19,20,16,23,24,15]; pos=0; msg=""
     while True:
-        order=visible_indices()+list(range(25,25+len(custom_rows())))+[21]+([1000] if (custom_rows() or not PORTABLE) else [])+[12,17,18,13,19,20,16,23,24,15]
+        order=visible_indices()+list(range(27,27+len(custom_rows())))+[21]+([1000] if (custom_rows() or not PORTABLE) else [])+[12,17,18,25,26,1001,1002,13,19,20,16,23,24,15]
         pos=min(pos,len(order)-1)
         render(order[pos],msg); msg=""
         k=read_key()
@@ -276,6 +287,10 @@ def main():
         elif k in ("e","E"): act(12)
         elif k in ("s","S"): act(17)
         elif k in ("m","M"): act(18)
+        elif k in ("g","G"): act(25)
+        elif k in ("k","K"): act(26)
+        elif k in ("c","C"): act(1001)
+        elif k in ("a","A"): act(1002)
         elif k in ("p","P"): act(16)
         elif k in ("f","F"): act(19)
         elif k in ("l","L"): act(20)
@@ -291,7 +306,7 @@ def main():
                 k2=msvcrt.getwch()
                 if k2.isdigit(): n=10+int(k2)
             if PORTABLE:
-                if 1<=n<=len(custom_rows()): act(25+n-1)
+                if 1<=n<=len(custom_rows()): act(27+n-1)
             elif 1<=n<=12: act(n-1)
             elif n==13: act(13)
             elif n==14: act(13)

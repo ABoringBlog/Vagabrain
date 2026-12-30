@@ -65,12 +65,25 @@ U 盘盘符 / 路径变化导致桌面快捷方式失效时，重跑 firstrun �
 | E | 独占模式（NAS / Linux） |
 | S | 自动 swap / pagefile 开关（按内存大小自动计算，默认开，作用于全部模型） |
 | M | mmap 开关（默认开，作用于全部模型；关掉则整模型载入内存） |
+| G | 最高内存占用（图像模型，可自选上限；实际预算取上限与实际可用内存的较小值） |
+| K | Skills 管理 |
 | P | 启动密码 |
 | F | 重新运行首次部署 / 依赖检查 |
 | L | 中文 / English 切换 |
 | Q | 退出 |
 
 对话框为全屏命令行图形界面：支持命令、Tab 补全、历史、进度 / 预计剩余显示，生成中仅 `/cancel` 可取消，中文提示词可自动译英。
+
+### 配套仓库：stable-diffusion.cpp 极限内存 fork（推荐一起安装）
+
+Vagabrain 的图像 / 视频生成引擎是单独发布的 **[stable-diffusion.cpp fork](https://github.com/ABoringBlog/stable-diffusion.cpp)**（基于上游 [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)，MIT）。它在上游基础上增加了极限内存模式：
+
+- CPU 分段执行 + `--max-ram` 进程内存预算（权重、工作区与激活一起计入），权重按预算常驻缓存、其余从存储流式读取；
+- VAE 逐层分段精确解码（中间特征可溢出到主机 scratch），不用重叠混合 tiling，不损失画质；
+- latent 逐步 checkpoint / 续跑：中断后可从主机 `localai` 里的 checkpoint 继续，参数不一致会拒绝续跑；
+- 目标是只剩约 1GB 内存也能跑大图像模型，同时在内存充足的机器上把实际可用内存用满；不降量化、不剪枝、不减步数、不降分辨率、不做近似缓存。
+
+Vagabrain 本体负责菜单、模型部署 / 管理、内存规划器（按实际可用内存与菜单 **G 最高内存占用** 设置生成引擎参数）、skills、指令编译与三平台（Windows / Linux / macOS Intel）入口；fork 只负责推理引擎。**推荐两个仓库一起安装**：把 fork 构建出的 `sd-cli` / `sd-server` 放进 Vagabrain 的 runtime 目录（或直接使用 Vagabrain Release 的 runtime 包，其中已包含该 fork 的构建），菜单即可自动按机器内存规划生成。只装 Vagabrain 而没有 runtime 时，文本对话可用，图像 / 视频生成不可用；只装 fork 则需自己写命令行参数，没有菜单、模型管理和内存规划。
 
 ### 说明与限制
 
@@ -136,12 +149,25 @@ If a desktop shortcut breaks after the drive letter/path changes, re-run firstru
 | E | Exclusive mode (NAS / Linux) |
 | S | Auto swap / pagefile toggle (sized by RAM, on by default, applies to all models) |
 | M | mmap toggle (on by default, applies to all models; off loads the whole model into RAM) |
+| G | Memory cap for image models (user-selectable maximum; effective budget is the smaller of the cap and actually available memory) |
+| K | Skills manager |
 | P | Startup password |
 | F | Re-run first deployment / dependency check |
 | L | Chinese / English |
 | Q | Quit |
 
 Dialogs are full-screen command-line UIs with commands, Tab completion, history, progress/ETA display; during generation only `/cancel` works, and Chinese prompts can be auto-translated to English.
+
+### Companion repository: the stable-diffusion.cpp extreme-memory fork (install together)
+
+Vagabrain's image/video engine is a separately published **[stable-diffusion.cpp fork](https://github.com/ABoringBlog/stable-diffusion.cpp)** (based on upstream [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), MIT). On top of upstream it adds an extreme-memory mode:
+
+- CPU segmented execution with a `--max-ram` process memory budget (weights, workspace, and activations all charged); weights stay resident up to the budget and the rest streams from storage;
+- layer-segmented exact VAE decode (intermediate features can spill to host scratch) instead of overlap-blend tiling, with no quality loss;
+- per-step latent checkpoint/resume from the host `localai` folder, refusing to resume when parameters do not match;
+- designed to run large image models with only about 1GB of memory left, while filling the actually available memory on larger machines; no quantization downgrade, pruning, fewer steps, lower resolution, or approximate caching.
+
+Vagabrain itself provides the menu, model deployment/management, the memory planner (engine arguments derived from actually available memory and the menu **G memory-cap** setting), skills, instruction compilation, and the three-platform (Windows / Linux / Intel macOS) entry points; the fork is only the inference engine. **Installing both repositories together is recommended**: put the fork's built `sd-cli` / `sd-server` into Vagabrain's runtime directory (or use the Vagabrain release runtime package, which already bundles this fork's build) and the menu plans generation around your machine's memory automatically. Vagabrain without the runtime still does text chat but no image/video generation; the fork alone means hand-writing CLI arguments with no menu, model management, or memory planning.
 
 ### Notes and limits
 

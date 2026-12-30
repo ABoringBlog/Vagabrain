@@ -28,6 +28,17 @@ DEFAULT_SETTINGS = {"auto_swap": True, "mmap": True}
 # needs its own firstrun). ai-win.py checks it and opens straight into
 # the menu instead of showing the setup wizard again.
 SETUP_DONE_FILE = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ai-win-runtime" / "setup-done"
+
+def compiler_local_copy():
+    """Resident compiler: copy small model to host localai (SHA-verified)."""
+    try:
+        import instruction_compiler as compiler
+        if compiler.model_available():
+            path = compiler.effective_model_path()
+            print(" [compiler] local copy:", path)
+    except Exception as e:
+        print(" [compiler] local copy skipped:", e)
+
 def refresh_storage_paths():
     """Rebind host-storage globals after firstrun chooses a localai folder."""
     global CONFIG, PASSWORD_FILE, STATE_FILE, PROFILE_FILE, SETTINGS_FILE
@@ -212,6 +223,28 @@ def find_sd_cli():
     found = shutil.which("sd-cli.exe") or shutil.which("sd-cli")
     return Path(found) if found else None
 
+# sd-cli-required-options: keep in sync across firstrun* + tools/runtime_check.py
+SD_CLI_REQUIRED_OPTIONS = ("--backend", "--params-backend", "--max-ram", "--max-vram",
+    "--threads", "--batched-cfg", "--attn-type",
+    "--vae-segmented", "--vae-scratch-dir",
+    "--vae-workspace-mb", "--checkpoint-dir",
+    "--resume-from", "--disable-prefetch",
+    "--mmap", "--no-mmap", "--diffusion-model",
+    "--t5xxl", "--clip_l", "--llm", "--vae",
+    "--cfg-scale", "--sampling-method", "--scheduler",
+    "--flow-shift", "--clip-skip", "--extra-sample-args",
+    "--linear-type", "--init-img", "--strength",
+    "--steps", "--seed")
+
+def sd_cli_missing_options(sd):
+    try:
+        r = subprocess.run([str(sd), "--help"], capture_output=True,
+                           text=True, timeout=20)
+        help_text = (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.SubprocessError):
+        return list(SD_CLI_REQUIRED_OPTIONS)
+    return [opt for opt in SD_CLI_REQUIRED_OPTIONS if opt not in help_text]
+
 def find_text_engine():
     env = os.environ.get("AI_TEXT_ENGINE")
     candidates = []
@@ -324,9 +357,25 @@ def check(readonly=True, dry_run=False):
         rec("deployed-models", "OK" if isinstance(reg, list) else "FAIL",
             "%d deployed (0 is valid; use menu D to deploy)" % (len(reg) if isinstance(reg, list) else -1))
         for e in (reg if isinstance(reg, list) else []):
-            p = ROOT / e.get("path", "") if not Path(e.get("path", "")).is_absolute() else Path(e.get("path", ""))
+            if not isinstance(e, dict):
+                continue
+            # Multi-file entries: every files[] component must exist with
+            # its recorded size, not just the primary path.
+            items = [(i.get("path", ""), i.get("size")) for i in e.get("files") or []
+                     if isinstance(i, dict)] or [(e.get("path", ""), e.get("size"))]
+            missing = []
+            for value, size in items:
+                p = Path(value)
+                if not p.is_absolute():
+                    if not (ROOT / p).exists() and p.parts[:1] != ("models",) and e.get("model_dir"):
+                        p = Path(e["model_dir"]) / p
+                    if not p.is_absolute():
+                        p = ROOT / p
+                if not p.is_file() or (size is not None and p.stat().st_size != size):
+                    missing.append(str(p))
             rec("model " + str(e.get("name", e.get("id", "?"))),
-                "OK" if p.is_file() else "WARN", "READY" if p.is_file() else "MISSING " + str(p))
+                "OK" if not missing else "WARN",
+                "READY" if not missing else "MISSING " + ", ".join(missing))
     else:
         manifest = read_json(MANIFEST_FILE)
         rec("model-manifest", "OK" if isinstance(manifest, list) else "FAIL", str(MANIFEST_FILE))
@@ -338,6 +387,12 @@ def check(readonly=True, dry_run=False):
     sd = find_sd_cli()
     rec("sd-cli.exe (Windows)", "OK" if sd else "WARN",
         str(sd) if sd else "MISSING - put sd-cli.exe in runtime/sd-cpp-win/ or set AI_SD_CLI; Linux runtime/sd-cpp/sd-cli cannot run on Windows")
+    if sd:
+        missing = sd_cli_missing_options(sd)
+        rec("sd-cli options", "OK" if not missing else "WARN",
+            "all planner options present" if not missing else
+            "MISSING " + ",".join(missing) +
+            " - stale sd-cli build; planner commands will fail")
     eng = find_text_engine()
     rec("text engine (Windows)", "OK" if eng else "WARN",
         str(eng) if eng else "MISSING - no Windows llama/bmoe server found; set AI_TEXT_ENGINE; Linux bmoe-server cannot run on Windows")
@@ -363,7 +418,7 @@ def check(readonly=True, dry_run=False):
 LAUNCHER_CMD = r"""@echo off
 rem AI Menu launcher (Windows 10/11) - auto-mount AI partition, then open menu.
 rem Canonical copy: win11\launch-ai-win.cmd next to the program files
-rem Desktop shortcut runs the staged local copy in %LOCALAPPDATA%\ai-win-runtime\
+rem AI Menu.exe stages and runs this script from %LOCALAPPDATA%\ai-win-runtime\
 rem because the partition script is unreachable before the partition is mounted.
 setlocal
 title AI Menu
@@ -414,7 +469,7 @@ exit /b 1
 
 :menu
 rem ai-win.py shows the firstrun wizard only when this computer has no
-rem setup-done marker and no desktop shortcut; otherwise straight to menu.
+rem setup-done marker; otherwise straight to menu.
 echo AI partition ready at %AI_ROOT%. Opening menu...
 "%PY%" -B "%AI_ROOT%\ai-win.py" %*
 set "_rc=%ERRORLEVEL%"
@@ -495,72 +550,57 @@ pause
 """
 
 
-def install_shortcut():
-    """Install desktop shortcut (dependency-install step).
+def install_desktop_exe():
+    """Deploy the AI Menu exe本体 to the Desktop (no .lnk shortcut).
 
-    Canonical launcher lives in win11\\launch-ai-win.cmd on the partition;
-    a staged local copy under %LOCALAPPDATA%\\ai-win-runtime\\ is what the
-    shortcut actually runs, because the partition script cannot be reached
-    before Pengwin mounts the partition. Running it auto-mounts the AI
-    partition (PengwinAI task, direct Pengwin fallback), waits for
-    C:\\mnt\\ai to be ready, then opens the ai-win menu in a command window.
+    "AI Menu.exe" (built from win11/launcher.c, icon embedded) stages the
+    canonical launcher cmd under %LOCALAPPDATA%\\ai-win-runtime\\ and runs
+    it: auto-mount the AI partition, then open the menu. Any legacy
+    "AI Menu.lnk" on the Desktop is removed. Portable installs record
+    their root in ai-root.txt so the exe finds the program folder
+    regardless of drive letter.
     """
-    if PORTABLE:
-        ps = ("$desktop=[Environment]::GetFolderPath('Desktop');"
-              "$lnk=Join-Path $desktop 'AI Menu.lnk';"
-              "$ws=New-Object -ComObject WScript.Shell;"
-              "$sc=$ws.CreateShortcut($lnk);"
-              "$sc.TargetPath=$env:AI_LAUNCHER;"
-              "$sc.WorkingDirectory=Split-Path $env:AI_LAUNCHER;"
-              "$sc.Description='Portable AI menu (deployed models only)';"
-              "$sc.WindowStyle=1;$sc.Save();Write-Output $lnk")
-        env = dict(os.environ); env["AI_LAUNCHER"] = str(ROOT / "ai-win.cmd")
-        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                           capture_output=True, text=True, env=env)
-        if r.returncode != 0:
-            print("shortcut install FAILED:", (r.stderr or r.stdout).strip()); return 1
-        print("desktop shortcut:", r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "")
-        print("OK: shortcut opens the portable menu in", ROOT)
-        print("NOTE: if the USB drive letter/path changes, re-run firstrun or open ai-win.cmd in the program folder.")
-        print("setup-done marker:", mark_setup_done())
-        return 0
-    win11 = ROOT / "win11"
-    win11.mkdir(parents=True, exist_ok=True)
-    canonical = win11 / "launch-ai-win.cmd"
-    data = LAUNCHER_CMD.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")
-    # Pengwin/WinFsp safe write (unique temp + os.replace), see write_atomic.
-    write_atomic(canonical, data)
     local_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ai-win-runtime"
     local_dir.mkdir(parents=True, exist_ok=True)
-    local_launcher = local_dir / "launch-ai-win.cmd"
-    write_atomic(local_launcher, data)
-    ps = (
-        "$desktop=[Environment]::GetFolderPath('Desktop');"
-        "$lnk=Join-Path $desktop 'AI Menu.lnk';"
-        "$ws=New-Object -ComObject WScript.Shell;"
-        "$sc=$ws.CreateShortcut($lnk);"
-        "$sc.TargetPath=$env:AI_LAUNCHER;"
-        "$sc.WorkingDirectory=Split-Path $env:AI_LAUNCHER;"
-        "$sc.Description='Auto-mount AI partition and open AI menu';"
-        "$sc.WindowStyle=1;"
-        "$sc.Save();"
-        "Write-Output $lnk"
-    )
-    env = dict(os.environ); env["AI_LAUNCHER"] = str(local_launcher)
-    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
-                       capture_output=True, text=True, env=env)
-    if r.returncode != 0:
-        print("shortcut install FAILED:", (r.stderr or r.stdout).strip())
+    if not PORTABLE:
+        win11 = ROOT / "win11"
+        win11.mkdir(parents=True, exist_ok=True)
+        data = LAUNCHER_CMD.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8")
+        write_atomic(win11 / "launch-ai-win.cmd", data)
+        write_atomic(local_dir / "launch-ai-win.cmd", data)
+    else:
+        write_atomic(local_dir / "ai-root.txt", str(ROOT) + "\n")
+    exe_src = ROOT / "AI Menu (Windows x86-64).exe"
+    if not exe_src.exists():
+        exe_src = ROOT / "AI Menu.exe"  # legacy name fallback
+    if not exe_src.is_file():
+        print("desktop exe install FAILED: AI Menu (Windows x86-64).exe not found in", ROOT)
         return 1
-    lnk = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
-    print("launcher (partition):", canonical)
-    print("launcher (local staged):", local_launcher)
-    print("desktop shortcut:", lnk)
-    print("OK: double-click the shortcut to auto-mount C:\\mnt\\ai and open the menu.")
-    # A shortcut means firstrun ran on this computer: record completion so
-    # the shortcut opens straight into the menu, no wizard every time.
+    desktop = Path.home() / "Desktop"
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command",
+                            "[Environment]::GetFolderPath('Desktop')"],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            desktop = Path(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        pass
+    desktop.mkdir(parents=True, exist_ok=True)
+    exe_dst = desktop / "AI Menu (Windows x86-64).exe"
+    write_atomic(exe_dst, exe_src.read_bytes())
+    for legacy in ("AI Menu.lnk", "AI Bootstrap (Windows).lnk", "AI Menu.exe"):
+        try:
+            (desktop / legacy).unlink()
+            print("removed legacy shortcut:", desktop / legacy)
+        except FileNotFoundError:
+            pass
+    print("desktop exe:", exe_dst)
+    print("OK: double-click AI Menu (Windows x86-64).exe to auto-mount C:\\mnt\\ai and open the menu.")
     print("setup-done marker:", mark_setup_done())
     return 0
+
+# Back-compat alias (older docs/flags say shortcut; no .lnk is created).
+install_shortcut = install_desktop_exe
 
 
 def winget_path():
@@ -723,6 +763,7 @@ def download_deps():
         print(" [bootstrap] FAILED:",e); fails.append("bootstrap")
     ram,commit,rec_pf=pagefile_info()
     print(" [pagefile] RAM %.1f GB commit %.1f GB recommended %d GB; wizard/menu S applies it (admin+restart)." % (ram or 0,commit or 0,rec_pf))
+    compiler_local_copy()
     print("Models are not downloaded here; use --check to verify model files.")
     if fails:
         print("DEPS RESULT: INCOMPLETE -",", ".join(fails)); return 1
@@ -756,7 +797,7 @@ def main():
     ap.add_argument("--record-hardware", action="store_true")
     ap.add_argument("--install-font", action="store_true")
     ap.add_argument("--enable-utf8", action="store_true")
-    ap.add_argument("--install-shortcut", action="store_true", help="install desktop shortcut that auto-mounts the AI partition and opens the menu")
+    ap.add_argument("--install-shortcut", action="store_true", help="deploy AI Menu (Windows x86-64).exe to the Desktop (no shortcut); auto-mounts the AI partition and opens the menu")
     args = ap.parse_args()
     if args.show_storage:
         print(storage.storage_dir()); return 0
@@ -805,7 +846,7 @@ def main():
     rc = check(readonly=False)
     if sys.stdin.isatty() and not args.no_shortcut_prompt:
         try:
-            ans = input("Install desktop shortcut (auto-mount AI partition + open menu)? [y/N] ").strip().lower()
+            ans = input("Put AI Menu (Windows x86-64).exe on the Desktop (auto-mount AI partition + open menu)? [y/N] ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             ans = ""
         if ans in ("y", "yes"):

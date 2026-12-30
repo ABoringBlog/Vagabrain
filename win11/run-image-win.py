@@ -5,7 +5,7 @@ or a built sd-cpp-windows tree). Linux sd-cli is never invoked.
 Usage: run-image-win.py <tier> "prompt" [W] [H] [steps]
        run-image-win.py upscale <input.png> [output.png] [factor]
 Env: IMAGE_SEED, IMAGE_NEGATIVE, IMAGE_DRY_RUN=1, IMAGE_UPSCALE=1,
-     IMAGE_UPSCALE_FACTOR, IMAGE_THREADS
+     IMAGE_UPSCALE_FACTOR, IMAGE_THREADS, IMAGE_CFG
 """
 import os, subprocess, sys, datetime
 from pathlib import Path
@@ -28,7 +28,78 @@ TIERS = {
  "bigasp": (20, ["--diffusion-model","models/bigasp-3/3fph2juh_flux2klein9b.safetensors","--llm","models/bigasp-3/Qwen3-8B-Q8_0.gguf","--vae","models/bigasp-3/flux2-vae.safetensors","--cfg-scale","4.0","--sampling-method","euler","--scheduler","flux2"]),
  "pony": (30, ["-m","models/cyberrealistic-pony/cyberrealisticPony_v180Coreshift-fp32.safetensors","--cfg-scale","5.0","--clip-skip","2","--sampling-method","dpm++2m","--scheduler","karras"]),
 }
-COMMON = ["--params-backend","disk","--vae-tiling"] + (["--mmap"] if frw.load_settings()["mmap"] else ["--no-mmap"])
+def common_args(tier, tokens, W, H, steps):
+    # Extreme-memory planner parity with portable_image_runner.py:
+    # budget=min(menu cap G, actual available-reserve), exact segmented
+    # VAE (lustify monolithic), checkpoint dir; fallback inside
+    # planner_args is segmented, never blend tiling.
+    try:
+        sys.path.insert(0, str(ROOT))
+        from runner_integration import planner_args
+        return planner_args(tier, tokens, str(ROOT), int(W), int(H),
+                            int(steps),
+                            mmap_enabled=bool(frw.load_settings()["mmap"]))
+    except Exception:
+        args = ["--params-backend", "disk"]
+        if tier != "lustify":
+            args.append("--vae-segmented")
+        # Fallback must still bound --max-ram (missing = unbounded in
+        # sd.cpp, silently lifting the menu-G cap). memory_cap is
+        # standalone stdlib; if even it fails, honour an env cap
+        # directly as the last resort.
+        try:
+            from memory_cap import fallback_max_ram_args, thread_args
+            args += fallback_max_ram_args() + thread_args()
+        except Exception:
+            raw = (os.environ.get("IMAGE_MEMORY_BUDGET_GB") or "")
+            raw = raw.strip().lower()
+            for suffix in ("gib", "gb", "g"):
+                if raw.endswith(suffix):
+                    raw = raw[:-len(suffix)].strip()
+                    break
+            try:
+                cap_gib = float(raw)
+            except ValueError:
+                cap_gib = 0.0
+            if 0 < cap_gib <= 1024:
+                budget = int(cap_gib * 1024 ** 3)
+                runtime = min(min(96 * 1024 ** 2,
+                                  max(48 * 1024 ** 2, budget // 12)),
+                              budget // 2)
+                args += ["--max-ram", "%.3f" % max(
+                    0.001,
+                    int((budget - runtime) / 1024 ** 3 * 1000) / 1000)]
+            else:
+                # No readable cap: fail closed, not unbounded.
+                args += ["--max-ram", "0.001"]
+            # Threads bounded by the env-cap budget (one per
+            # 256MiB); IMAGE_THREADS only within that bound.
+            try:
+                _want = int(os.environ.get('IMAGE_THREADS') or 0)
+            except ValueError:
+                _want = 0
+            _limit = 1   # unknown budget: fail closed
+            if 0 < cap_gib <= 1024:
+                _limit = max(1, min(os.cpu_count() or 1, int(cap_gib * 4)))
+            args += ['--threads', str(max(1, min(_want, _limit))
+                                      if _want > 0 else _limit)]
+        args.append("--mmap" if frw.load_settings()["mmap"] else "--no-mmap")
+        return args
+
+def apply_cfg_override(args):
+    """IMAGE_CFG replaces the tier fixed --cfg-scale in place."""
+    raw=os.environ.get("IMAGE_CFG")
+    if not raw:
+        return args
+    cfg=float(raw)
+    if not 0<cfg<=100:
+        raise ValueError("IMAGE_CFG must be >0 and <=100")
+    out=list(args)
+    for i,tok in enumerate(out[:-1]):
+        if tok=="--cfg-scale":
+            out[i+1]=str(cfg); return out
+    return out+["--cfg-scale",str(cfg)]
+
 
 def absolutize(args):
     out=[]
@@ -37,11 +108,10 @@ def absolutize(args):
     return out
 
 def run_sd(sd, args, log):
-    cmd=[str(sd)]
-    th=os.environ.get("IMAGE_THREADS","")
-    if th.isdigit() and int(th)>0:
-        cmd+=["--threads",th]
-    cmd+=args
+    # --threads comes from planner_args / upscale_memory_args,
+    # bounded by the memory budget; appending IMAGE_THREADS here
+    # would reintroduce the unbounded duplicate.
+    cmd=[str(sd)]+args
     if os.environ.get("IMAGE_DRY_RUN"):
         print("DRY-RUN:", subprocess.list2cmdline(cmd)); return 0
     with open(log,"ab") as lf:
@@ -49,6 +119,48 @@ def run_sd(sd, args, log):
         for line in p.stdout:
             sys.stdout.buffer.write(line); sys.stdout.buffer.flush(); lf.write(line)
         return p.wait()
+
+
+def _upscale_memory_args():
+    """Menu-G cap bound for ESRGAN upscale (missing --max-ram is
+    unbounded in sd.cpp). memory_cap is standalone stdlib; if even it
+    fails, honour an env cap directly as the last resort."""
+    try:
+        from memory_cap import upscale_memory_args
+        return upscale_memory_args()
+    except Exception:
+        args = ["--params-backend", "disk"]
+        raw = (os.environ.get("IMAGE_MEMORY_BUDGET_GB") or "").strip().lower()
+        for suffix in ("gib", "gb", "g"):
+            if raw.endswith(suffix):
+                raw = raw[:-len(suffix)].strip()
+                break
+        try:
+            cap_gib = float(raw)
+        except ValueError:
+            cap_gib = 0.0
+        if 0 < cap_gib <= 1024:
+            budget = int(cap_gib * 1024 ** 3)
+            runtime = min(min(96 * 1024 ** 2,
+                              max(48 * 1024 ** 2, budget // 12)),
+                          budget // 2)
+            args += ["--max-ram", "%.3f" % max(
+                0.001, int((budget - runtime) / 1024 ** 3 * 1000) / 1000)]
+        else:
+            # No readable cap at all: fail closed at the planner
+            # floor instead of unbounded (missing --max-ram).
+            args += ["--max-ram", "0.001"]
+        # Threads bounded by the same budget (one per 256MiB);
+        # IMAGE_THREADS honoured only within that bound.
+        try:
+            want = int(os.environ.get("IMAGE_THREADS") or 0)
+        except ValueError:
+            want = 0
+        limit = 1   # unknown budget: fail closed
+        if 0 < cap_gib <= 1024:
+            limit = max(1, min(os.cpu_count() or 1, int(cap_gib * 4)))
+        args += ["--threads", str(max(1, min(want, limit)) if want > 0 else limit)]
+        return args
 
 def upscale(sd, inp, out, factor, log):
     if factor not in (2,4,8,16):
@@ -59,7 +171,7 @@ def upscale(sd, inp, out, factor, log):
         print("FAILED upscale model missing:",model); return 1
     sd_out=out.with_name(out.stem+"-tmp.png") if half else out
     rc=run_sd(sd,(["--mmap"] if frw.load_settings()["mmap"] else ["--no-mmap"])+["-M","upscale","-i",str(inp),"--upscale-model",str(model),
-                  "--upscale-repeats",str(repeats),"--upscale-tile-size","128","-o",str(sd_out)],log)
+                  "--upscale-repeats",str(repeats),"--upscale-tile-size","128"]+_upscale_memory_args()+["-o",str(sd_out)],log)
     if os.environ.get("IMAGE_DRY_RUN"):
         print("UPSCALED:",out); return 0
     if rc==0 and half and sd_out.is_file():
@@ -97,7 +209,8 @@ def main(argv):
         print("FAILED: Windows sd-cli.exe missing. Put it in runtime/sd-cpp-win/ or set AI_SD_CLI. Linux sd-cli cannot run on Windows.")
         return 1
     args=absolutize(TIERS[tier][1])+["-p",prompt,"-n",os.environ.get("IMAGE_NEGATIVE","bad hands, bad anatomy, ugly, deformed, blurry"),
-          "-W",W,"-H",H,"--steps",steps]+COMMON
+          "-W",W,"-H",H,"--steps",steps]+common_args(tier, TIERS[tier][1], W, H, steps)
+    args=apply_cfg_override(args)
     if os.environ.get("IMAGE_SEED"):
         args+=["--seed",os.environ["IMAGE_SEED"]]
     args+=["-o",str(out)]

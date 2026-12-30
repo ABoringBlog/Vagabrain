@@ -43,7 +43,7 @@ refresh_custom() {
     while IFS=$'\t' read -r model_id model_label; do
         [[ -n "$model_id" ]] && visible_models[$model_id]=1
     done < <(python3 -B "$ROOT/model_admin.py" --list 2>/dev/null)
-    entries=$((25+${#custom_rows[@]}))
+    entries=$((29+${#custom_rows[@]}))
 }
 refresh_custom
 
@@ -132,6 +132,14 @@ change_password() {
 }
 memory_state() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])) if __import__("os").path.exists(sys.argv[1]) else {}; print("ON" if d.get(sys.argv[2],True) else "OFF")' "$LOCALAI_DIR/config/memory-settings.json" "$1" 2>/dev/null || echo ON; }
 toggle_memory() { python3 "$ROOT/firstrun.py" "$1"; printf '\n按回车返回菜单。\n'; read -r _ || true; message="$2: $(memory_state "$3")"; }
+memory_cap_state() { python3 -B "$ROOT/memory_cap.py" --show --lang en 2>/dev/null || echo AUTO; }
+choose_memory_cap() {
+    local language=zh; zh || language=en
+    if ((color)); then printf '\033[2J\033[H'; fi
+    python3 -B "$ROOT/memory_cap.py" --choose --lang "$language" || true
+    printf '\n按回车返回菜单。\n'; read -r _ || true
+    if zh; then message="最高内存占用：$(python3 -B "$ROOT/memory_cap.py" --show --lang zh 2>/dev/null)"; else message="Memory cap: $(memory_cap_state)"; fi
+}
 exclusive_state() {
     if [[ -f "$LOCALAI_DIR/config/exclusive-state.json" ]]; then echo "ON"; else echo "OFF"; fi
 }
@@ -199,9 +207,9 @@ render_raw() {
             row "DEPLOYED MODELS"
             for i in "${!custom_rows[@]}"; do
                 IFS=$'\t' read -r custom_id custom_type custom_name custom_state <<< "${custom_rows[$i]}"
-                marker="  "; [[ "$selected" == "$((25+i))" ]] && marker="> "
-                if [[ "$selected" == "$((25+i))" ]]; then style "1;36"; fi
-                row "$marker$((i+1))  ${custom_name:0:48}"
+                marker="  "; [[ "$selected" == "$((29+i))" ]] && marker="> "
+                if [[ "$selected" == "$((29+i))" ]]; then style "1;36"; fi
+                row "$marker$((i+1))  ${custom_name}"
                 reset
                 row "      $custom_type  |  $custom_state"
             done
@@ -245,7 +253,7 @@ render_raw() {
     reset
     line
     fi
-    for i in 19 24 12 17 18 13 14 22 23 16 20 21 15; do
+    for i in 19 24 12 17 18 25 26 27 28 13 14 22 23 16 20 21 15; do
         if ((PORTABLE)) && [[ "$i" == 24 ]] && ((${#custom_rows[@]}==0)); then continue; fi
         marker="  "; [[ "$selected" == "$i" ]] && marker="> "
         if [[ "$selected" == "$i" ]]; then style "1;36"; fi
@@ -253,7 +261,11 @@ render_raw() {
             19) row "${marker}D  Deploy new model";;
             24) row "${marker}R  Delete model";;
             17) row "${marker}S  Auto swap (RAM-sized swapfile)  |  $(memory_state auto_swap)";;
-            18) row "${marker}M  mmap (all text/image/upscale models)  |  $(memory_state mmap)";;
+            18) row "${marker}M  mmap (all text/image/upscale/video models)  |  $(memory_state mmap)";;
+            25) row "${marker}G  Memory cap (image models max RAM)  |  $(memory_cap_state)";;
+            26) row "${marker}K  Skills (prompt skills for text chat)";;
+            27) row "${marker}C  Compiler resident (small model + skills)";;
+            28) row "${marker}A  Desktop control (local agent)";;
             12) row "${marker}E  Exclusive mode (pause NAS services for AI)  |  $(exclusive_state)";;
             13) if ((PORTABLE)); then row "${marker}13  Stop inference"; else row "${marker}13  Stop inference and safely unmount AI disk"; fi;;
             14) row "${marker}14  Stop, unmount and power off Linux / VM";;
@@ -271,13 +283,14 @@ render_raw() {
         row "CUSTOM MODELS"
         for i in "${!custom_rows[@]}"; do
             IFS=$'\t' read -r custom_id custom_type custom_name custom_state <<< "${custom_rows[$i]}"
-            marker="  "; [[ "$selected" == "$((25+i))" ]] && marker="> "
-            row "${marker}C$((i+1))  ${custom_name:0:48}"
+            marker="  "; [[ "$selected" == "$((29+i))" ]] && marker="> "
+            row "${marker}C$((i+1))  ${custom_name}"
             row "      $custom_type  |  $custom_state"
         done
         line
     fi
-    row "UP/DOWN Navigate  ENTER Select  1-14 Quick select  D/R/E/S/M/P/F/L/I/X/Q"
+    row "UP/DOWN Navigate  ENTER Select  1-14 Quick select"
+    row "D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q"
     line
     [[ -z "$message" ]] || printf '\n%s\n' "$message"
 }
@@ -473,7 +486,7 @@ while true; do
             IFS= read -rsn1 -t 0.4 follow || true
             if ((PORTABLE)); then
                 n="$key"; [[ "$follow" =~ ^[0-9]$ ]] && n="${key}${follow}"
-                if ((n>=1 && n<=${#custom_rows[@]})); then selected=$((24+n)); else continue; fi
+                if ((n>=1 && n<=${#custom_rows[@]})); then selected=$((28+n)); else continue; fi
             elif [[ "$key" == 1 && "$follow" =~ ^[0-4]$ ]]; then
                 selected=$((10+follow-1))
                 ((selected >= 12)) && selected=$((selected+1))
@@ -485,6 +498,10 @@ while true; do
         p|P) selected=16;;
         s|S) selected=17;;
         m|M) selected=18;;
+        g|G) selected=25;;
+        k|K) selected=26;;
+        c|C) selected=27;;
+        a|A) selected=28;;
         i|I) selected=20;;
         x|X) selected=21;;
         f|F) selected=22;;
@@ -495,8 +512,8 @@ while true; do
     esac
     if ((PORTABLE)) && ((selected<12)); then continue; fi
     if ((!PORTABLE)) && ((selected<12)) && [[ -z "${visible_models[${model_keys[$selected]}]:-}" ]]; then continue; fi
-    if ((selected>=25)); then
-        IFS=$'\t' read -r custom_id custom_type custom_name custom_state <<< "${custom_rows[$((selected-25))]}"
+    if ((selected>=29)); then
+        IFS=$'\t' read -r custom_id custom_type custom_name custom_state <<< "${custom_rows[$((selected-29))]}"
         if [[ "$custom_state" != READY ]]; then message="Custom model is not installed or failed verification: $custom_name"; continue; fi
         trap ':' INT
         if [[ "$custom_type" == text ]]; then
@@ -505,6 +522,8 @@ while true; do
             python3 -B "$ROOT/image_chat.py" "custom:$custom_id" || read -r -p "Press ENTER to return: " _
         elif [[ "$custom_type" == upscale ]]; then
             AI_CUSTOM_UPSCALE_ID="$custom_id" python3 -B "$ROOT/upscale_chat.py" || read -r -p "Press ENTER to return: " _
+        elif [[ "$custom_type" == video ]]; then
+            python3 -B "$ROOT/deploy-model.py" --launch "$custom_id" || read -r -p "Press ENTER to return: " _
         else
             python3 -B "$ROOT/deploy-model.py" --launch "$custom_id" || read -r -p "Press ENTER to return: " _
         fi
@@ -536,6 +555,10 @@ while true; do
         16) change_password;;
         17) toggle_memory --toggle-swap "Auto swap" auto_swap;;
         18) toggle_memory --toggle-mmap "mmap" mmap;;
+        25) choose_memory_cap;;
+        26) language=zh; zh || language=en; python3 -B "$ROOT/skills.py" --lang "$language" || true;;
+        27) language=zh; zh || language=en; python3 -B "$ROOT/instruction_compiler.py" --manage --lang "$language" || true;;
+        28) language=zh; zh || language=en; python3 -B "$ROOT/desktop_agent.py" --lang "$language" || true;;
         22) wizard;;
         23) if zh; then save_language en; else save_language zh; fi;;
     esac

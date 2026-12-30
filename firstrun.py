@@ -524,17 +524,17 @@ def step_hardware(ctx):
         tier = "nas-16gb"
         expert_cache_gb = min(10, max(4, int(mem_gb) - 6))
         image_default = "1024x1024"
-        sd_params = "--params-backend disk --mmap --vae-tiling"
+        sd_params = "--params-backend disk --mmap --vae-segmented"
     elif mem_gb >= 8:
         tier = "mid-8gb"
         expert_cache_gb = 4
         image_default = "1024x1024"
-        sd_params = "--params-backend disk --mmap --vae-tiling"
+        sd_params = "--params-backend disk --mmap --vae-segmented"
     else:
         tier = "below-spec"
         expert_cache_gb = 1
         image_default = "1024x1024 (NAS 16GB 默认；本机内存低于规格)"
-        sd_params = "--params-backend disk --mmap --vae-tiling"
+        sd_params = "--params-backend disk --mmap --vae-segmented"
     ctx.profile = {
         "generated": now(), "hostname": platform.node(),
         "mem_gb": mem_gb, "cpu_model": model, "cpu_cores": cores,
@@ -605,11 +605,18 @@ def step_dependencies(ctx):
     sd_path = ROOT / "runtime/sd-cpp/sd-cli"
     if sd_path.is_file() and os.access(sd_path, os.X_OK):
         rc, help_text = run([str(sd_path), "--help"], timeout=20)
-        required_options = ("--diffusion-model", "--t5xxl", "--clip_l", "--llm",
-                            "--vae", "--params-backend", "--mmap", "--vae-tiling",
+        # sd-cli-required-options: keep in sync across firstrun* + tools/runtime_check.py
+        required_options = ("--backend", "--params-backend", "--max-ram", "--max-vram",
+                            "--threads", "--batched-cfg", "--attn-type",
+                            "--vae-segmented", "--vae-scratch-dir",
+                            "--vae-workspace-mb", "--checkpoint-dir",
+                            "--resume-from", "--disable-prefetch",
+                            "--mmap", "--no-mmap", "--diffusion-model",
+                            "--t5xxl", "--clip_l", "--llm", "--vae",
                             "--cfg-scale", "--sampling-method", "--scheduler",
                             "--flow-shift", "--clip-skip", "--extra-sample-args",
-                            "--linear-type")
+                            "--linear-type", "--init-img", "--strength",
+                            "--steps", "--seed")
         missing_options = [opt for opt in required_options if opt not in help_text]
         if rc or missing_options:
             problems.append("sd-cli 参数不完整: " + ",".join(missing_options or [str(rc)]))
@@ -801,9 +808,24 @@ def model_entries():
         reg = read_json(ROOT / "config/custom-models.json")
         out = []
         for e in (reg if isinstance(reg, list) else []):
-            if e.get("path"):
+            if not isinstance(e, dict):
+                continue
+            # deploy-model.py records "size" (not "bytes") and, for
+            # multi-file models, a files[] list covering every component.
+            files = e.get("files") if isinstance(e.get("files"), list) else None
+            if files:
+                for item in files:
+                    if isinstance(item, dict) and item.get("path"):
+                        rel = item["path"]
+                        p = Path(rel)
+                        if (not p.is_absolute() and not (ROOT / p).exists()
+                                and p.parts[:1] != ("models",) and e.get("model_dir")):
+                            rel = str(Path(e["model_dir"]) / p)
+                        out.append({"key": e.get("id", "?"), "path": rel,
+                                    "bytes": item.get("size", 0), "url": ""})
+            elif e.get("path"):
                 out.append({"key": e.get("id", "?"), "path": e["path"],
-                            "bytes": e.get("bytes", 0), "url": e.get("url", "")})
+                            "bytes": e.get("size", e.get("bytes", 0)), "url": e.get("url", "")})
         return out
     entries = []
     manifest = read_json(MANIFEST_FILE)
@@ -825,18 +847,23 @@ def step_models(ctx):
     for e in model_entries():
         path = ROOT / e["path"]
         allowed_sizes = {e["bytes"], e.get("alternate_bytes", e["bytes"])}
-        if path.is_file() and path.stat().st_size in allowed_sizes:
+        # bytes==0 means "size not recorded" (custom model): existence is
+        # all that can be checked, not a demand for a zero-byte file.
+        if path.is_file() and (not e["bytes"] or path.stat().st_size in allowed_sizes):
             continue
         if path.is_file():
             problems.append(f"{e['key']} 大小不符 {path.stat().st_size} 不在 {sorted(allowed_sizes)}")
         else:
             problems.append(f"{e['key']} 缺失")
         download_bytes = e.get("alternate_bytes", e["bytes"])
-        cmd = (f"sudo mkdir -p '{path.parent}' && sudo curl -fC - -L '{e['url']}' "
-               f"-o '{path}.part' && test $(sudo stat -c %s '{path}.part') -eq {download_bytes} "
-               f"&& sudo mv '{path}.part' '{path}'")
-        notes.append(f"{e['key']} 续传命令: {cmd}" + (f"（{e['note']}）" if e.get("note") else ""))
-        if ctx.download and not ctx.readonly:
+        if e.get("url"):
+            cmd = (f"sudo mkdir -p '{path.parent}' && sudo curl -fC - -L '{e['url']}' "
+                   f"-o '{path}.part' && test $(sudo stat -c %s '{path}.part') -eq {download_bytes} "
+                   f"&& sudo mv '{path}.part' '{path}'")
+            notes.append(f"{e['key']} 续传命令: {cmd}" + (f"（{e['note']}）" if e.get("note") else ""))
+        else:
+            notes.append(f"{e['key']} 无下载地址：用菜单 D 以相同显示名重新部署即可续传/补齐")
+        if e.get("url") and ctx.download and not ctx.readonly:
             ctx.log(f"  下载 {e['key']} ...")
             rc, out = run(["sudo", "-n", "mkdir", "-p", str(path.parent)])
             if rc == 0:
@@ -947,6 +974,40 @@ def ensure_swap():
     print("swap enabled"); return 0
 
 
+def install_desktop_entry():
+    """Install ~/.local/share/applications/vagabrain-linux-x86-64.desktop (Linux).
+
+    Icon points at ROOT/icon.png (absolute, resolved at install time);
+    Exec keeps using the ai command entry. Both coexist.
+    """
+    apps = Path.home() / ".local" / "share" / "applications"
+    apps.mkdir(parents=True, exist_ok=True)
+    entry = apps / "vagabrain-linux-x86-64.desktop"
+    text = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Vagabrain AI Menu (Linux x86-64)\n"
+        "Comment=Portable local AI menu\n"
+        f"Exec={ROOT / 'ai'}\n"
+        f"Icon={ROOT / 'icon.png'}\n"
+        "Terminal=true\n"
+        "Categories=Utility;\n")
+    entry.write_text(text, encoding="utf-8")
+    entry.chmod(0o755)
+    print("desktop entry installed:", entry)
+    return 0
+
+
+def compiler_local_copy():
+    """Resident compiler: copy small model to host localai (SHA-verified)."""
+    try:
+        import instruction_compiler as compiler
+        if compiler.model_available():
+            path = compiler.effective_model_path()
+            print(" [compiler] local copy:", path)
+    except Exception as e:
+        print(" [compiler] local copy skipped:", e)
+
 def main():
     ap = argparse.ArgumentParser(description="NAS AI first-run 部署程序")
     ap.add_argument("--check", action="store_true", help="只读快速校验")
@@ -962,10 +1023,13 @@ def main():
     ap.add_argument("--ensure-swap", action="store_true")
     ap.add_argument("--memory-status", action="store_true")
     ap.add_argument("--menu-check", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--install-desktop", action="store_true", help="安装 Linux .desktop 入口（图标 icon.png，Exec 仍为 ai）")
     ap.add_argument("--storage-parent")
     ap.add_argument("--storage-dir")
     ap.add_argument("--show-storage", action="store_true")
     args = ap.parse_args()
+    if args.install_desktop:
+        return install_desktop_entry()
     if args.show_storage:
         print(storage.storage_dir()); return 0
     if args.storage_parent or args.storage_dir:
@@ -1020,6 +1084,7 @@ def main():
     if mode == "full":
         try: ensure_swap()
         except Exception as e: ctx.log(f"swap setup failed: {e}")
+    compiler_local_copy()
     all_ok = all(results)
     ok = step_verified(ctx, all_ok)
     if not ctx.readonly:
