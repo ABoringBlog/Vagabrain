@@ -183,16 +183,58 @@ TEXT_FILES = {
 }
 
 
-def text_command(key, context=16384, dry_run=False):
+def text_model_path(key):
+    """Absolute path of the GGUF a text key must load (identity anchor)."""
     if key.startswith("custom:"):
         entry = custom_model(key[7:], "text")
         if entry is None:
             raise ValueError("Custom text model not found: " + key)
         model = Path(entry["path"])
-        if not model.is_absolute():
-            model = ROOT / model
-    else:
-        model = ROOT / "models" / TEXT_FILES[key]
+        return model if model.is_absolute() else ROOT / model
+    return ROOT / "models" / TEXT_FILES[key]
+
+
+def _identity_forms(value):
+    text = str(value or "").strip().strip('"').replace("\\", "/")
+    name = text.rsplit("/", 1)[-1]
+    stem = name[:-5] if name.lower().endswith(".gguf") else name
+    # Sharded GGUF: name-00001-of-00040.gguf identifies the whole set.
+    import re
+    unsharded = re.sub(r"-\d{5}-of-\d{5}$", "", stem)
+    return text, name, stem, unsharded
+
+
+def model_identity_matches(expected_path, key, candidates):
+    """True only if a serving engine identifies as the expected model.
+
+    candidates: ids/paths reported by the engine (/v1/models id,
+    /props model_path/alias). A foreign service on the port (another
+    tier, another shard set) must not match.
+    """
+    exp_text, exp_name, exp_stem, exp_unsharded = _identity_forms(expected_path)
+    aliases = {key, key[7:] if key.startswith("custom:") else key}
+    for cand in candidates or []:
+        text, name, stem, unsharded = _identity_forms(cand)
+        if not text:
+            continue
+        if text in aliases:
+            return True
+        if name and name == exp_name:
+            return True
+        if unsharded and unsharded == exp_unsharded:
+            return True
+        if "/" in text and exp_text.endswith("/" + text):
+            return True
+        # Display-name ids (e.g. "Qwen3.6-35B-A3B" for the fast file):
+        # require a digit so generic words cannot match every model.
+        if len(stem) >= 8 and any(c.isdigit() for c in stem) and \
+                (stem in exp_stem or exp_stem in stem):
+            return True
+    return False
+
+
+def text_command(key, context=16384, dry_run=False):
+    model = text_model_path(key)
     if sys.platform == "linux":
         return [str(ROOT / "run-model.sh"), key, "--ctx-size", str(context)]
     cmd = [str(text_binary(dry_run)), "-m", str(model), "--ctx-size", str(context),

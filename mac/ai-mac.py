@@ -86,6 +86,12 @@ def act(sel):
         return 2
     if sel < 12 and not menu.admin.visible(menu.builtin_key(sel)):
         return 2
+    if sel < 12:
+        state = menu.builtin_state(menu.builtin_key(sel))
+        if state not in ("READY", "UNVERIFIED"):
+            print("Model is not installed or incomplete:", state)
+            input("Enter...")
+            return 1
     if sel < 3:
         return run(ROOT / "chat.py", menu.TEXT[sel][2])
     if sel < 11:
@@ -125,6 +131,8 @@ def act(sel):
 
 
 def main():
+    if "--verify-models" in sys.argv:
+        return menu.verify_models()
     if "--preview" in sys.argv:
         menu.render(menu.model_entries()[0][0] if menu.model_entries() else 21)
         return 0

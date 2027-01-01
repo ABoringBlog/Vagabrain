@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Vagabrain - Author: Xiangping Yin. Developed with Muse.
 # Windows 10/11 parity menu: same graphic TUI, language, setup wizard as Linux ./ai
-import json, os, shutil, subprocess, sys
+import hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
 import portable_runtime as port
 import memory_cap
@@ -51,31 +51,124 @@ def save_lang(v):
     try: d=json.loads(p.read_text(encoding="utf-8"))
     except Exception: pass
     d["ui"]=v; safe_write_text(p,json.dumps(d,ensure_ascii=False))
-ZH.update({"DEPLOYED MODELS":"已部署模型","No models deployed yet - use D to deploy a model":"尚未部署模型 - 按 D 部署新模型","Deployment: PORTABLE (deployed models only)":"部署状态：便携版（仅已部署模型）","Stop inference":"停止推理","CUSTOM MODELS":"已部署模型","VIDEO MODELS":"视频模型","OTHER MODELS":"其他模型"})
+ZH.update({"UNVERIFIED":"未验证","SIZE MISMATCH":"大小不符","DOWNLOADING":"下载中","Deployment: NOT VERIFIED":"部署状态：未验证","Deployment: PARTIAL - see model states":"部署状态：部分完成 - 见模型状态","DEPLOYED MODELS":"已部署模型","No models deployed yet - use D to deploy a model":"尚未部署模型 - 按 D 部署新模型","Deployment: PORTABLE (deployed models only)":"部署状态：便携版（仅已部署模型）","Stop inference":"停止推理","CUSTOM MODELS":"已部署模型","VIDEO MODELS":"视频模型","OTHER MODELS":"其他模型"})
 ZH.update({"Import host storage ZIP":"导入主机数据 ZIP", "Export host storage ZIP":"导出主机数据 ZIP",
            "Deploy new model":"部署新模型", "Delete model":"删除模型", "K  Skills (prompt skills for text chat)":"K  Skills（文本对话提示词技能）","C  Compiler resident (small model + skills)":"C  编译器常驻（小模型 + skills）",
            "UP/DOWN Navigate  ENTER Select":"↑↓ 选择  回车 确认","Quick select":"快速选择","D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q":"D 部署  R 删除  E 独占 S swap M mmap G 内存上限 K Skills C 编译器常驻 A 桌面控制  P 密码 F 首次部署 L 语言 I 导入 X 导出 Q 退出"})
 def builtin_key(i):
     return TEXT[i][2] if i<3 else 'image:'+IMG[i-3][2] if i<11 else 'upscale'
 def visible_indices(): return [] if PORTABLE else [i for i in range(12) if admin.visible(builtin_key(i))]
+# Built-in component files with exact sizes (mirrors the Linux menu).
+# READY requires every component present at exact size AND a SHA256
+# verification record (config/model-verification.json, written by
+# --verify-models) still matching size+mtime. Size-correct but never
+# hashed is UNVERIFIED, never READY.
+_COMMON=[("models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf",3293271232),
+         ("models/flux1-dev/clip_l.safetensors",246144152),
+         ("models/flux1-dev/ae.safetensors",335304388)]
+BUILTIN_FILES={
+ "fast":[("models/qwen36-35b/Qwen3.6-35B-A3B-Uncensored-xCloud-Q4_K_M.gguf",21166757664)],
+ "balanced":[("models/qwen38-flash-next/Qwen3.8-Flash-Next-Uncensored.Q3_K_M.gguf",94137093632)],
+ "max":[("models/qwen35-397b/Qwen3.5-397B-A17B-Opus-4.6-Reasoning-Uncensored-Q3_K_M.gguf",189510738752)],
+ "image:max":[("models/flux1-dev/flux1-dev-Q5_K_S.gguf",8285267232)]+_COMMON,
+ "image:balanced":[("models/realvisxl-v5/RealVisXL_V5.0_fp16.safetensors",6938065488)],
+ "image:fast":[("models/realvisxl-lightning/RealVisXL_V5.0_Lightning_fp16.safetensors",6938065512)],
+ "image:chroma":[("models/chroma1-hd/Chroma1-HD-Q8_0.gguf",9735409824),_COMMON[0],_COMMON[2]],
+ "image:lustify":[("models/lustify/lustify-v10-krea-turbo-int8_convrot.safetensors",14135121080,13148974712),
+                  ("models/lustify/Qwen3VL-4B-Instruct-Q8_0.gguf",4280406144),
+                  ("models/lustify/wan_2.1_vae.safetensors",253815318)],
+ "image:pixelwave":[("models/pixelwave/pixelwave_flux1_schnell_04_Q8_0.gguf",12701058080)]+_COMMON,
+ "image:bigasp":[("models/bigasp-3/3fph2juh_flux2klein9b.safetensors",18157185168),
+                 ("models/bigasp-3/Qwen3-8B-Q8_0.gguf",8709519168),
+                 ("models/bigasp-3/flux2-vae.safetensors",336211292)],
+ "image:pony":[("models/cyberrealistic-pony/cyberrealisticPony_v180Coreshift-fp32.safetensors",13875718752)],
+ "upscale":[("models/upscaler/4x-UltraSharp.pth",66961958)],
+}
+def _verification_records(root):
+    try:
+        data=json.loads((root/"config/model-verification.json").read_text(encoding="utf-8"))
+        return data if isinstance(data,dict) else {}
+    except Exception:
+        return {}
+def builtin_state(key,root=None):
+    root=ROOT if root is None else Path(root)
+    records=_verification_records(root); unverified=False
+    for spec in BUILTIN_FILES.get(key,[]):
+        rel,sizes=spec[0],spec[1:]
+        path=root/rel
+        if not path.is_file():
+            part=Path(str(path)+".part")
+            if part.is_file() and sizes[0]:
+                return "DOWNLOADING %d%%"%(part.stat().st_size*100//sizes[0])
+            return "NOT INSTALLED"
+        st=path.stat()
+        if st.st_size not in sizes:
+            return "SIZE MISMATCH"
+        rec=records.get(rel)
+        if not (isinstance(rec,dict) and rec.get("size")==st.st_size
+                and rec.get("mtime")==int(st.st_mtime)
+                and isinstance(rec.get("sha256"),str) and len(rec["sha256"])==64):
+            unverified=True
+    return "UNVERIFIED" if unverified else "READY"
+def deployment_state(root=None):
+    root=ROOT if root is None else Path(root)
+    marker=False
+    try:
+        marker=any(ln.strip()=="DEPLOYMENT_VERIFIED"
+                   for ln in (root/"REPORT.md").read_text(encoding="utf-8",errors="replace").splitlines())
+    except OSError:
+        pass
+    if not marker:
+        return "NOT VERIFIED"
+    keys=[builtin_key(i) for i in range(12) if admin.visible(builtin_key(i))]
+    if keys and all(builtin_state(k,root)=="READY" for k in keys):
+        return "VERIFIED"
+    return "PARTIAL - see model states"
+def verify_models(root=None):
+    # Explicit, opt-in full SHA256 pass over built-in files that are
+    # present at exact size; writes the records builtin_state checks.
+    root=ROOT if root is None else Path(root)
+    records=_verification_records(root); done=skipped=0
+    for key,specs in BUILTIN_FILES.items():
+        for spec in specs:
+            rel,sizes=spec[0],spec[1:]; path=root/rel
+            if not path.is_file() or path.stat().st_size not in sizes:
+                print("skip (missing/size):",rel); skipped+=1; continue
+            print("hashing",rel,"...",flush=True)
+            h=hashlib.sha256()
+            with open(path,"rb") as f:
+                for block in iter(lambda:f.read(8*1024*1024),b""): h.update(block)
+            st=path.stat()
+            records[rel]={"size":st.st_size,"mtime":int(st.st_mtime),"sha256":h.hexdigest()}
+            done+=1
+    safe_write_text(root/"config/model-verification.json",
+                    json.dumps(records,ensure_ascii=False,indent=2)+"\n")
+    print("verified %d file(s), skipped %d"%(done,skipped))
+    return 0 if done else 1
 def model_entries():
     # Dynamic sections: every deployed model goes to its own category,
     # no fixed slots. Returns [(sel,kind,name,detail,state)] in display
     # order; sel keeps legacy ids (builtin 0-11, custom 27+j).
     rows=custom_rows(); vis=set(visible_indices()); out=[]
     def customs(kind):
-        return [(27+j,kind,name,detail or kind,state) for j,(ident,k,name,state,detail) in enumerate(rows) if k==kind]
+        out=[]
+        for j,row in enumerate(rows):
+            ident,k,name,state,detail=(list(row)+[""])[:5]
+            if k==kind: out.append((27+j,kind,name,detail or kind,state))
+        return out
     if not PORTABLE:
-        out+=[(i,"text",TEXT[i][0],TEXT[i][1],"READY") for i in range(3) if i in vis]
+        out+=[(i,"text",TEXT[i][0],TEXT[i][1],builtin_state(builtin_key(i))) for i in range(3) if i in vis]
     out+=customs("text")
     if not PORTABLE:
-        out+=[(j+3,"image",IMG[j][0],IMG[j][1],"READY") for j in range(8) if j+3 in vis]
+        out+=[(j+3,"image",IMG[j][0],IMG[j][1],builtin_state(builtin_key(j+3))) for j in range(8) if j+3 in vis]
     out+=customs("image")
     out+=customs("video")
     if not PORTABLE and 11 in vis:
-        out+=[(11,"upscale","Image upscaler 4x-UltraSharp (single / batch)","","READY")]
+        out+=[(11,"upscale","Image upscaler 4x-UltraSharp (single / batch)","",builtin_state("upscale"))]
     out+=customs("upscale")
-    out+=[(27+j,kind,name,detail or kind,state) for j,(ident,kind,name,state,detail) in enumerate(rows) if kind not in ("text","image","video","upscale")]
+    out+=[(27+j,k,name,detail or k,state) for j,row in enumerate(rows)
+          for ident,k,name,state,detail in [(list(row)+[""])[:5]]
+          if k not in ("text","image","video","upscale")]
     return out
 def t(s):
     if lang()!="zh": return s
@@ -182,7 +275,7 @@ def render(sel,msg=""):
     st=settings(); free=shutil.disk_usage(ROOT)
     rows=custom_rows()
     line(); row("MENU"); line()
-    row("Deployment: PORTABLE (deployed models only)" if PORTABLE else "Deployment: VERIFIED")
+    row("Deployment: PORTABLE (deployed models only)" if PORTABLE else "Deployment: "+deployment_state())
     row(f"Storage: {free.free/1e9:.0f}G free / {free.total/1e9:.0f}G total")
     row("Inference: llama.cpp | API 127.0.0.1:8765 | one model"); line()
     entries=model_entries()
@@ -246,6 +339,11 @@ def act(sel):
     if sel==21: return run([str(ROOT/"deploy-model.py"),"--lang",lang()])
     if PORTABLE and sel<12: return 2
     if sel<12 and not admin.visible(builtin_key(sel)): return 2
+    if sel<12:
+        state=builtin_state(builtin_key(sel))
+        if state not in ("READY","UNVERIFIED"):
+            print("Model is not installed or incomplete:",state)
+            print("Complete the installation/download before launching."); input("Enter..."); return 1
     if sel<3: return run([str(ROOT/"chat.py"),TEXT[sel][2]])
     if sel<11: return run([str(ROOT/"image_chat.py"),IMG[sel-3][2]])
     if sel==11: return run([str(ROOT/"upscale_chat.py")])
@@ -264,6 +362,7 @@ def act(sel):
     if sel==16: return firstrun("--password-set")
     return 0
 def main():
+    if "--verify-models" in sys.argv: return verify_models()
     if "--preview" in sys.argv: render(model_entries()[0][0] if model_entries() else 21); return 0
     if "--dry-run-launch" in sys.argv:
         for i in visible_indices():

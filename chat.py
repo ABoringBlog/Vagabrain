@@ -173,6 +173,9 @@ def clip(s,n):
 def wrapped(text,n):
     return ui_text.wrap_text(clean(text),n)
 
+class IdentityError(RuntimeError):
+    """The service on the port is not the selected model."""
+
 class Engine:
     def __init__(self,key,context=CONTEXT_DEFAULT):
         if context not in CONTEXT_CHOICES:
@@ -181,9 +184,18 @@ class Engine:
         self.temp=tempfile.TemporaryDirectory(prefix="nasai-chat-")
         self.portfile=pathlib.Path(self.temp.name)/"port"
         self.logpath=storage.path("logs")/("chat-"+key+".log")
-        self.logpath.parent.mkdir(exist_ok=True)
+        self.logpath.parent.mkdir(parents=True,exist_ok=True)
         self.log=self.logpath.open("ab",buffering=0)
+        self.expected_model=port.text_model_path(key)
         try:
+            # A healthy service already on 8765 is not ours: never adopt
+            # it as this model (wrong-identity fake READY).
+            try:
+                occupied=api_json("http://127.0.0.1:8765/health",timeout=0.3).get("status")=="ok"
+            except Exception:
+                occupied=False
+            if occupied:
+                raise RuntimeError("Port 8765 already serves another model/service; stop it before starting "+key+".")
             cmd=port.text_command(key,context)
             if sys.platform=="linux":cmd+=["--port-file",str(self.portfile)]
             else:port.atomic_text(self.portfile,"8765")
@@ -200,16 +212,28 @@ class Engine:
         if time.monotonic()-self.started>1800:
             raise RuntimeError("Model startup timed out. See engine log.")
         try:
-            port=int(self.portfile.read_text().strip())
-            if not 1<=port<=65535: return False
-            url="http://127.0.0.1:%d"%port
+            port_no=int(self.portfile.read_text().strip())
+            if not 1<=port_no<=65535: return False
+            url="http://127.0.0.1:%d"%port_no
             if api_json(url+"/health").get("status")!="ok": return False
             models=api_json(url+"/v1/models").get("data") or []
             if not models or self.proc.poll() is not None: return False
-            context=int(api_json(url+"/props")["default_generation_settings"]["n_ctx"])
+            props=api_json(url+"/props")
+            candidates=[m.get("id") for m in models if isinstance(m,dict)]
+            candidates += [props.get("model_path"),props.get("model_alias")]
+            expected=getattr(self,"expected_model",None) or port.text_model_path(self.key)
+            if not port.model_identity_matches(expected,self.key,candidates):
+                raise IdentityError(
+                    "Port %d serves %r, not the selected model %s; refusing to report READY."
+                    % (port_no, candidates[0] if candidates else None,
+                       pathlib.Path(expected).name))
+            context=int(props["default_generation_settings"]["n_ctx"])
             if context<=0: return False
+            if self.proc.poll() is not None: return False
             self.url=url;self.model=models[0]["id"];self.context=context
             return True
+        except IdentityError:
+            raise
         except (OSError,ValueError,KeyError,RuntimeError,urllib.error.URLError):
             return False
     def stop(self):

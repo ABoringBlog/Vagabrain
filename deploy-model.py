@@ -237,6 +237,8 @@ def digest(path):
 def verify(path, size=None, sha256=None):
     if not path.is_file():
         raise FileNotFoundError(path)
+    if path.stat().st_size == 0:
+        raise ValueError("Empty file: " + str(path))
     if size is not None and path.stat().st_size != size:
         raise ValueError("Size mismatch: expected %d, got %d" % (size, path.stat().st_size))
     if sha256 and digest(path).lower() != sha256.lower():
@@ -438,6 +440,16 @@ def entry_state(entry):
                 verify(path, size)
         else:
             verify(model_path(entry), entry.get("size"))
+        # Sharded GGUF: every shard must exist, not just the first one
+        # named in the registry (missing shards are not READY).
+        primary = model_path(entry)
+        m = re.match(r"^(.+)-(\d{5})-of-(\d{5})(\.gguf)$", primary.name, re.I)
+        if m:
+            total = int(m.group(3))
+            for i in range(1, total + 1):
+                shard = primary.with_name(
+                    "%s-%05d-of-%05d%s" % (m.group(1), i, total, m.group(4)))
+                verify(shard)
         return "READY"
     except (OSError, ValueError, KeyError):
         return "NOT INSTALLED"
