@@ -35,14 +35,14 @@ except ImportError:
 
 ROOT = port.ROOT
 MODELS = {
-    "max": ("FLUX.1 dev Q5", "极致档 | 写实最强 | 慢", 20),
-    "balanced": ("RealVisXL V5", "均衡档 | 写实主力", 28),
-    "fast": ("RealVisXL Lightning", "快速档 | 6 步出图", 6),
-    "chroma": ("Chroma1-HD Q8_0", "Chroma | 40 步", 40),
-    "lustify": ("Lustify v10 Krea 2 Turbo INT8", "Krea2 | 8 步", 8),
-    "pixelwave": ("PixelWave FLUX.1-schnell 04 Q8_0", "FLUX.1 | 4 步", 4),
-    "bigasp": ("bigASP 3 FLUX.2 Klein 9B", "FLUX.2 | 20 步", 20),
-    "pony": ("CyberRealistic Pony v18 CoreShift FP32", "Pony | 30 步", 30),
+    "max": ("FLUX.1 dev Q5【通用】", "极致档 | 写实最强 | 慢", 20),
+    "balanced": ("RealVisXL V5【通用】", "均衡档 | 写实主力", 28),
+    "fast": ("RealVisXL Lightning【通用】", "快速档 | 6 步出图", 6),
+    "chroma": ("Chroma1-HD Q8_0【兼容】", "Chroma | 40 步", 40),
+    "lustify": ("Lustify v10 Krea 2 Turbo INT8【特化】", "Krea2 | 8 步", 8),
+    "pixelwave": ("PixelWave FLUX.1-schnell 04 Q8_0【通用】", "FLUX.1 | 4 步", 4),
+    "bigasp": ("bigASP 3 FLUX.2 Klein 9B【特化】", "FLUX.2 | 20 步", 20),
+    "pony": ("CyberRealistic Pony v18 CoreShift FP32【特化】", "Pony | 30 步", 30),
 }
 for _e in port.custom_models("image"):
     MODELS["custom:" + _e["id"]] = (_e["name"], "?????", int(_e.get("steps", 20)))
@@ -67,7 +67,7 @@ MODEL_FILES = {
     "bigasp": (("bigasp-3/3fph2juh_flux2klein9b.safetensors", 18157185168),
                ("bigasp-3/Qwen3-8B-Q8_0.gguf", 8709519168),
                ("bigasp-3/flux2-vae.safetensors", 336211292)),
-    "pony": (("cyberrealistic-pony/cyberrealisticPony_v180Coreshift-fp32.safetensors", 13875718752),),
+    "pony": (("cyberrealistic-pony/cyberrealisticPony_v180Coreshift-fp32.safetensors", (13875718752, 13708411142)),),
 }
 
 
@@ -588,6 +588,19 @@ class Generator:
                              "常驻模型已加载，复用权重缓存" if reused
                              else "常驻模型加载中（首次）"))
 
+            def on_progress(job):
+                prog = job.get("progress") or {}
+                stage = str(prog.get("stage") or "")
+                cur, total = prog.get("completed"), prog.get("total")
+                label = {"sampling": "sampling", "loading": "loading tensors",
+                         "encoding": "encoding prompt", "executing": "executing dgl",
+                         "waiting": "waiting", "downloading": "downloading",
+                         "decoding": "vae decoding"}.get(stage, stage)
+                if cur is not None and total:
+                    self.events.put(("line", "%s %s/%s" % (label or "sampling", cur, total)))
+                elif label:
+                    self.events.put(("line", label))
+
             def work():
                 try:
                     out = server.generate(
@@ -596,7 +609,7 @@ class Generator:
                         strength=float(env.get("IMAGE_STRENGTH", "0.75")),
                         cfg=(float(env["IMAGE_CFG"])
                              if env.get("IMAGE_CFG") else None),
-                        output=output)
+                        output=output, progress=on_progress)
                     self.events.put(("line", "DONE: " + str(out)))
                     self.events.put(("done", (0, str(out))))
                 except Exception as exc:
@@ -694,6 +707,17 @@ class App:
         self.hist_items = []
         self.hist_pick = 0
         self.hist_scroll = 0
+        self._prev_size = None
+        self.degradation_notice = ""
+        self._degrad_seen = 0
+        try:
+            curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        except Exception:
+            pass
+        try:  # bracketed paste: pasted multi-line text arrives as one block
+            sys.stdout.write("\x1b[?2004h"); sys.stdout.flush()
+        except Exception:
+            pass
         self.hist_mode = "view"
         self.gen_translated = ""
         self.state = "PREVIEW" if preview else "READY"
@@ -719,6 +743,13 @@ class App:
                   + (" | 预览模式，不运行真实模型。" if preview else ""))
         self.note("尺寸 %dx%d | 步数 %d | seed 随机 | 输出 %s"
                   % (self.w, self.h, self.steps, storage.path("images")))
+
+    def memory_cap_text(self):
+        try:
+            import memory_cap
+            return memory_cap.format_cap(memory_cap.load_cap_gb(), "zh")
+        except Exception:
+            return "自动"
 
     def name(self, tier=None):
         return MODELS[tier or self.tier][0]
@@ -787,6 +818,10 @@ class App:
 
     def render(self):
         h, w = self.s.getmaxyx()
+        if self._prev_size is not None and self._prev_size != (h, w):
+            self._force_gfx_clear = True
+            self._frame_sig = None
+        self._prev_size = (h, w)
         busy_sec = int(time.monotonic() - self.gen_started) if self.gen_started and self.gen else -1
         trans_sec = int(time.monotonic() - self.trans_started) if self.pending and self.trans_started else -1
         sig = hash((h, w, tuple(self.transcript), self.buf, self.cursor, self.scroll,
@@ -828,6 +863,7 @@ class App:
         self.put(1, 1, ui_text.fit_segments(
             [self.name(), self.state, "%dx%d" % (self.w, self.h),
              "步数 " + str(self.steps),
+             "内存 " + self.memory_cap_text(),
              "seed " + ("随机" if self.seed < 0 else str(self.seed)),
              "放大 " + {"ask": "询问", "on": "自动", "off": "关"}[self.upscale_mode],
              "译英 " + ("开" if self.translate_on else "关")],
@@ -837,8 +873,6 @@ class App:
             self.put(2, 1, ui_text.fit_segments(
                 ["翻译中… 已用 %s" % fmt_dur(elapsed),
                  "中文 prompt 译英（离线）", "仅 /cancel 可取消"], w - 2))
-        elif self.gen is not None:
-            self.put(2, 1, self.progress_line(w))
         else:
             self.put(2, 1, "-" * (w - 3))
         lines = []  # (text, attr, thumb_path, thumb_row)
@@ -855,6 +889,12 @@ class App:
                 for line in wrapped(role + " > " + text, w - 4):
                     lines.append((line, self.accent if role == "你" else
                                   curses.A_DIM if role == "系统" else 0, None, None))
+            lines.append(("", 0, None, None))
+        if self.gen is not None:
+            lines.append(("AI > " + self.progress_line(w), self.accent, None, None))
+            if self.degradation_notice:
+                for _l in wrapped(self.degradation_notice, w - 4):
+                    lines.append((_l, curses.A_DIM, None, None))
             lines.append(("", 0, None, None))
         msg_lines = ui_text.message_lines(self.message, w)
         room = max(1, h - 6 - len(msg_lines))
@@ -875,7 +915,7 @@ class App:
         if self.busy_verb() and not self.buf:
             self.put(h - 2, 1 + width(prefix), clip(self.busy_hint(), available), curses.A_DIM)
         else:
-            self.put(h - 2, 1 + width(prefix), clip(self.buf[start:], available))
+            self.put(h - 2, 1 + width(prefix), clip(self.buf[start:].replace("\n", "⏎"), available))
         self.put(h - 1, 1, self.busy_hint() or
                  ("/new  /model  /size  /steps  /seed  /negative  /upscale  /translate  /view  /history  /back  /help" if w >= 100 else "/new  /model  /size  /steps  /skill  /view  /history  /back  /help"),
                  curses.A_DIM)
@@ -1030,7 +1070,8 @@ class App:
             return
         skill = None
         if skillmod is not None and compiler is not None:
-            hits = skillmod.resolve(prompt, self.skill_name or None, target="image", model=self.tier)
+            hits = (skillmod.resolve(prompt, self.skill_name, target="image", model=self.tier)
+                    if self.skill_name else [])  # only explicit skill rewrites
             skill = hits[0] if hits else None
         if skill is not None:
             self.pending = prompt
@@ -1386,19 +1427,25 @@ class App:
                 return "放大中 %s/%s" % (m.group(1), m.group(2))
             return "放大中"
         m = re.search(r"(\d+)\s*/\s*(\d+)", payload)
+        if "executing" in low:
+            return "准备中"
+        if "waiting" in low:
+            return "排队等待"
+        if "downloading" in low:
+            return "下载模型"
         if "sampling started" in low:
             self.sampling_started = True
             self.load_counter = None
-            return "生成步数 0/%d" % self.steps
+            return "采样 0/%d" % self.steps
         if "loading tensors completed" in low or "encode_prompt completed" in low:
             self.load_counter = None
             if getattr(self, "sampling_started", False):
-                return "生成步数 0/%d" % self.steps
+                return "采样 0/%d" % self.steps
             return "准备中"
         if "host memory precheck" in low or "trying allocation" in low:
             if getattr(self, "sampling_started", False):
                 self.load_counter = None
-                return "生成步数 0/%d" % self.steps
+                return "采样 0/%d" % self.steps
             return None
         if any(k in low for k in ("loading", "load model", "tensor", "weights")) \
                 or re.search(r"\bload(ing|ed)?\b", low):
@@ -1409,8 +1456,8 @@ class App:
             return "文本编码"
         if "sampling" in low and "complet" not in low:
             if m and int(m.group(2)) < 100:
-                return "生成步数 %s/%s" % (m.group(1), m.group(2))
-            return "生成步数 0/%d" % self.steps
+                return "采样 %s/%s" % (m.group(1), m.group(2))
+            return "采样 0/%d" % self.steps
         if any(k in low for k in ("vae", "decoding", "decode")):
             return "VAE 解码"
         if any(k in low for k in ("save", "saving", "write image", "output")):
@@ -1421,17 +1468,30 @@ class App:
                 if cur >= total:
                     self.load_counter = None
                     if getattr(self, "sampling_started", False):
-                        return "生成步数 0/%d" % self.steps
+                        return "采样 0/%d" % self.steps
                     return "准备中"
                 self.load_counter = (cur, total)
                 return "加载模型"
-            return "生成步数 %d/%d" % (cur, total)
+            return "采样 %d/%d" % (cur, total) if total == self.steps else "采样分段 %d/%d" % (cur, total)
         pct = re.search(r"(\d+(?:\.\d+)?)\s*%", payload)
         if pct:
             return "生成中 " + pct.group(1) + "%"
         return None
 
+    def poll_degradations(self):
+        try:
+            import resident_watchdog, json as _json
+            path = resident_watchdog.degradation_path(resident_watchdog.localai_dir())
+            lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+            if len(lines) > self._degrad_seen:
+                last = _json.loads(lines[-1])
+                self.degradation_notice = "常驻降级 %s: %s（已记录）" % (last.get("service",""), last.get("reason",""))
+                self._degrad_seen = len(lines)
+        except Exception:
+            pass
+
     def check_gen(self):
+        self.poll_degradations()
         if self.gen is None:
             return
         while True:
@@ -1794,10 +1854,10 @@ class App:
                 img = [n for n in sorted(allsk) if "image" in allsk[n].get("types", ["text"])]
                 self.note("图像 skills：" + (", ".join(img) or "无")
                           + "\n用法 /skill 名称 选择，/skill - 清除；当前："
-                          + (self.skill_name or "无（关键词自动匹配）"))
+                          + (self.skill_name or "无（未选 skill，不改写）"))
             elif arg == "-":
                 self.skill_name = ""
-                self.note("已清除 skill（关键词自动匹配）")
+                self.note("已清除 skill（未选 skill，不改写）")
             elif arg in skillmod.for_model(skillmod.enabled_skills(), self.tier) and "image" in skillmod.enabled_skills()[arg].get("types", ["text"]):
                 self.skill_name = arg
                 self.note(compiler_ux.skill_selected_notice(
@@ -1903,6 +1963,12 @@ class App:
             self.message = "  ".join(hits)
 
     def keypress(self, k):
+        if isinstance(k, tuple) and k and k[0] == "paste":
+            if not self.popup:  # one instruction, blank lines included
+                text = k[1][:max(0, 16000 - len(self.buf))]
+                self.buf = self.buf[:self.cursor] + text + self.buf[self.cursor:]
+                self.cursor += len(text)
+            return
         if self.history_keypress(k):
             return
         if self.popup == "upscale":
@@ -2013,6 +2079,15 @@ class App:
             self.cursor = 0
         elif k in (curses.KEY_END, "\x05"):
             self.cursor = len(self.buf)
+        elif k == curses.KEY_MOUSE:
+            try:
+                _id, _x, _y, _z, bstate = curses.getmouse()
+                if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
+                    self.scroll += 3
+                elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
+                    self.scroll = max(0, self.scroll - 3)
+            except Exception:
+                pass
         elif k == curses.KEY_PPAGE:
             self.scroll += max(1, self.s.getmaxyx()[0] - 8)
         elif k == curses.KEY_NPAGE:
@@ -2038,12 +2113,46 @@ class App:
                 if not isinstance(v, str):
                     return v
                 seq += v
+            if seq == "[2":  # possible bracketed-paste start ESC[200~
+                for _ in range(3):
+                    v = self.s.get_wch()
+                    if not isinstance(v, str):
+                        break
+                    seq += v
+                if seq == "[200~":
+                    return ("paste", self._read_paste())
+                seq = seq[:2]
         except curses.error:
             pass
         finally:
             self.s.timeout(100)
         return {"[A": curses.KEY_UP, "OA": curses.KEY_UP,
                 "[B": curses.KEY_DOWN, "OB": curses.KEY_DOWN}.get(seq, "\x1b")
+
+    def _read_paste(self):
+        # Collect until ESC[201~; blank lines stay inside the one instruction.
+        buf = []
+        self.s.timeout(1000)
+        try:
+            while len(buf) < 16000:
+                v = self.s.get_wch()
+                if v == "\x1b":
+                    tail = ""
+                    for _ in range(5):
+                        c = self.s.get_wch()
+                        if not isinstance(c, str):
+                            break
+                        tail += c
+                    if tail == "[201~":
+                        break
+                    buf.append("\x1b" + tail)
+                elif isinstance(v, str):
+                    buf.append(v)
+        except curses.error:
+            pass
+        finally:
+            self.s.timeout(100)
+        return "".join(buf).replace("\r\n", "\n").replace("\r", "\n")
 
     def run(self):
         while self.exit_code is None:
@@ -2076,6 +2185,10 @@ class App:
                 proc.terminate()
             except Exception:
                 pass
+        try:
+            sys.stdout.write("\x1b[?2004l"); sys.stdout.flush()
+        except Exception:
+            pass
         clear_terminal_graphics()
         try:
             self.s.clear()
@@ -2087,6 +2200,7 @@ class App:
 
 
 def main():
+    os.environ["VAGABRAIN_UI"]="1"
     args = sys.argv[1:]
     if args == ["--render-preview"]:
         with storage.preview_home(): return port.render_preview(lambda s:App(s,"fast",True))

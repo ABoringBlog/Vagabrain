@@ -39,7 +39,7 @@ import portable_runtime as port
 
 DEFAULT_INTERVAL_S = 15.0
 ALARM_AFTER = 3          # consecutive failed restarts -> alarm
-MAX_BACKOFF_S = 300.0
+MAX_BACKOFF_S = 3600.0
 _HEALTH_TIMEOUT = 3.0
 
 
@@ -126,7 +126,9 @@ def record_degradation(service, reason, localai=None):
     except OSError:
         pass
     _append_log(localai, "ALARM degradation %s: %s" % (service, reason))
-    print("⚠ 常驻降级 %s: %s（已记录，见 resident-degradations.jsonl）"
+    import os as _os
+    if not _os.environ.get("VAGABRAIN_UI"):
+        print("⚠ 常驻降级 %s: %s（已记录，见 resident-degradations.jsonl）"
           % (service, reason), file=sys.stderr)
     return record
 
@@ -303,7 +305,7 @@ class ResidentWatchdog:
         event = {"service": svc.name, "event": "restart-failed",
                  "reason": reason,
                  "consecutive_failures": self.failures[svc.name]}
-        if self.failures[svc.name] >= self.alarm_after:
+        if self.failures[svc.name] == self.alarm_after:  # record once per failure streak, no spam
             event["event"] = "alarm"
             _append_log(self.localai,
                         "ALARM %s restart failed %d times consecutively: %s"

@@ -64,7 +64,7 @@ def act(sel):
         rows = menu.custom_rows()
         if sel - 27 >= len(rows):
             return 2
-        ident, kind, name, state = rows[sel - 27]
+        ident, kind, name, state = rows[sel - 27][:4]
         if state != "READY":
             print("Model unavailable:", name)
             input("Enter...")
@@ -126,7 +126,7 @@ def act(sel):
 
 def main():
     if "--preview" in sys.argv:
-        menu.render(27 if (menu.PORTABLE and menu.custom_rows()) else 21 if menu.PORTABLE else 0)
+        menu.render(menu.model_entries()[0][0] if menu.model_entries() else 21)
         return 0
     if "--dry-run-launch" in sys.argv:
         return menu.main()
@@ -139,10 +139,10 @@ def main():
         done = False
     if not done:
         run(FIRST, "--wizard")
-    order = menu.visible_indices() + list(range(27, 27 + len(menu.custom_rows()))) + [21] + ([1000] if (menu.custom_rows() or not menu.PORTABLE) else []) + [12, 17, 18, 25, 26, 1001, 1002, 13, 19, 20, 16, 23, 24, 15]
+    order = [e[0] for e in menu.model_entries()] + [21] + ([1000] if (menu.custom_rows() or not menu.PORTABLE) else []) + [12, 17, 18, 25, 26, 1001, 1002, 13, 19, 20, 16, 23, 24, 15]
     pos = 0
     while True:
-        order = menu.visible_indices() + list(range(27, 27 + len(menu.custom_rows()))) + [21] + ([1000] if (menu.custom_rows() or not menu.PORTABLE) else []) + [12, 17, 18, 25, 26, 1001, 1002, 13, 19, 20, 16, 23, 24, 15]
+        order = [e[0] for e in menu.model_entries()] + [21] + ([1000] if (menu.custom_rows() or not menu.PORTABLE) else []) + [12, 17, 18, 25, 26, 1001, 1002, 13, 19, 20, 16, 23, 24, 15]
         pos = min(pos, len(order) - 1)
         menu.render(order[pos])
         pressed = key()
@@ -156,10 +156,8 @@ def main():
             act(order[pos])
         elif pressed.startswith("num") or pressed.isdigit():
             n = int(pressed[3:] if pressed.startswith("num") else pressed)
-            if menu.PORTABLE:
-                if 1 <= n <= len(menu.custom_rows()): act(27 + n - 1)
-            elif 1 <= n <= 12: act(n - 1)
-            elif n in (13, 14): act(13)
+            ents = menu.model_entries()
+            if 1 <= n <= len(ents): act(ents[n - 1][0])
 
 
 if __name__ == "__main__":

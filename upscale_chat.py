@@ -1485,6 +1485,7 @@ class App:
 
 
 def main():
+    os.environ["VAGABRAIN_UI"]="1"
     args = sys.argv[1:]
     if args == ["--render-preview"]:
         with storage.preview_home(): return port.render_preview(lambda s:App(s,True))

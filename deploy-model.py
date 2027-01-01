@@ -399,6 +399,31 @@ def entry_files(entry):
     return out
 
 
+def entry_detail(entry):
+    # Second menu row, same style as builtin spec lines.
+    if entry.get("detail"):
+        return str(entry["detail"])
+    kind=entry.get("type"); name=str(entry.get("name") or entry.get("id") or "")
+    path=str(entry.get("path") or "")
+    m=re.search(r"(Q\d(?:_[A-Z0-9]+)?|IQ\d_[A-Z]+|FP16|FP32|BF16|INT8)",path,re.I)
+    quant=m.group(1).upper() if m else ""
+    if kind=="text":
+        ctx=entry.get("ctx")
+        bits=[b for b in (quant, ("ctx %d"%ctx) if ctx else "") if b]
+        return "  ".join(bits) or "text"
+    if kind=="image":
+        bits=[]
+        if entry.get("steps"): bits.append("%d steps"%entry["steps"])
+        if quant: bits.append(quant)
+        return " | ".join(bits) or "image"
+    if kind=="video":
+        low=(name+" "+path).lower()
+        if "minimax" in low: return "video | MiniMax H3"
+        if "a14b" in low: return "video | Wan2.2 A14B"
+        if "ti2v" in low: return "video | Wan2.2 TI2V-5B"
+        return "video"
+    return kind or "other"
+
 def entry_state(entry):
     if not isinstance(entry, dict) or not entry.get("type"):
         return "NOT INSTALLED"
@@ -961,7 +986,7 @@ def main():
                 continue
             if e.get("add_to_menu", True) and admin.visible('custom:'+e['id']):
                 label = re.sub(r"[\t\r\n]+", " ", str(e.get("name") or e["id"]))
-                print("%s\t%s\t%s\t%s" % (e["id"], e["type"], label, entry_state(e)))
+                print("%s\t%s\t%s\t%s\t%s" % (e["id"], e["type"], label, entry_state(e), re.sub(r"[\t\r\n]+"," ",entry_detail(e))))
         return 0
     if args.launch:
         e = next((e for e in registry() if isinstance(e, dict) and e.get("id") == args.launch), None)

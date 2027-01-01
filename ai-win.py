@@ -15,7 +15,7 @@ try:
 except ImportError:
     msvcrt=None
 TEXT=[("Qwen3.6-35B-A3B","35B / 3B active   Q4_K_M","fast"),("Qwen3.8 Flash-Next","Flash-Next        Q3_K_M","balanced"),("Qwen3.5-397B-A17B Opus","397B / 17B active Q3_K_M","max")]
-IMG=[("FLUX.1 dev Q5 (max quality, slow)","20 steps | best quality","max"),("RealVisXL V5 (balanced)","28 steps | photoreal main","balanced"),("RealVisXL Lightning (fast)","6 steps | quick draft","fast"),("Chroma1-HD Q8_0","40 steps | Chroma","chroma"),("Lustify v10 Krea 2 Turbo INT8","8 steps | Krea2","lustify"),("PixelWave FLUX.1-schnell 04 Q8_0","4 steps | FLUX.1","pixelwave"),("bigASP 3 FLUX.2 Klein 9B","20 steps | FLUX.2","bigasp"),("CyberRealistic Pony v18 CoreShift FP32","30 steps | Pony","pony")]
+IMG=[("FLUX.1 dev Q5 (max quality, slow)【通用】","20 steps | best quality","max"),("RealVisXL V5 (balanced)【通用】","28 steps | photoreal main","balanced"),("RealVisXL Lightning (fast)【通用】","6 steps | quick draft","fast"),("Chroma1-HD Q8_0【兼容】","40 steps | Chroma","chroma"),("Lustify v10 Krea 2 Turbo INT8【特化】","8 steps | Krea2","lustify"),("PixelWave FLUX.1-schnell 04 Q8_0【通用】","4 steps | FLUX.1","pixelwave"),("bigASP 3 FLUX.2 Klein 9B【特化】","20 steps | FLUX.2","bigasp"),("CyberRealistic Pony v18 CoreShift FP32【特化】","30 steps | Pony","pony")]
 ZH={"MENU":"菜单","TEXT MODELS":"文本模型","IMAGE MODELS":"图像模型","IMAGE UPSCALER":"图像放大","Deployment: VERIFIED":"部署状态：校验通过","Storage:":"存储：","free":"可用","total":"总计","READY":"就绪","NOT INSTALLED":"未安装","Exclusive mode (pause NAS services for AI)":"独占模式（暂停 NAS 服务给 AI）","Auto swap (RAM-sized pagefile)":"自动 swap（按内存算 pagefile）","mmap (all text/image/upscale/video models)":"mmap（全部文本/图像/放大/视频模型）","Memory cap (image models max RAM)":"最高内存占用（图像模型）","AUTO":"自动","Stop inference and safely unmount AI disk":"停止推理并安全卸载 AI 分区","Exit menu":"退出菜单","Change launch password":"修改启动密码","First-run setup / dependencies":"首次部署 / 依赖安装","Interface Language":"界面语言","K  Skills (prompt skills for text chat)":"K  Skills（文本对话提示词技能）","C  Compiler resident (small model + skills)":"C  编译器常驻（小模型 + skills）","A  Desktop control (local agent)":"A  桌面控制（本地 agent）",
            "UP/DOWN Navigate  ENTER Select  1-14 Quick select  E/S/M/P/F/L/Q":"↑↓ 选择  回车 确认  1-14 快速选择  E 独占 S swap M mmap P 密码 F 首次部署 L 语言 Q 退出","ON":"开","OFF":"关","NOT SET":"未设置"}
 def safe_write_text(p,text):
@@ -51,13 +51,32 @@ def save_lang(v):
     try: d=json.loads(p.read_text(encoding="utf-8"))
     except Exception: pass
     d["ui"]=v; safe_write_text(p,json.dumps(d,ensure_ascii=False))
-ZH.update({"DEPLOYED MODELS":"已部署模型","No models deployed yet - use D to deploy a model":"尚未部署模型 - 按 D 部署新模型","Deployment: PORTABLE (deployed models only)":"部署状态：便携版（仅已部署模型）","Stop inference":"停止推理","CUSTOM MODELS":"已部署模型"})
+ZH.update({"DEPLOYED MODELS":"已部署模型","No models deployed yet - use D to deploy a model":"尚未部署模型 - 按 D 部署新模型","Deployment: PORTABLE (deployed models only)":"部署状态：便携版（仅已部署模型）","Stop inference":"停止推理","CUSTOM MODELS":"已部署模型","VIDEO MODELS":"视频模型","OTHER MODELS":"其他模型"})
 ZH.update({"Import host storage ZIP":"导入主机数据 ZIP", "Export host storage ZIP":"导出主机数据 ZIP",
            "Deploy new model":"部署新模型", "Delete model":"删除模型", "K  Skills (prompt skills for text chat)":"K  Skills（文本对话提示词技能）","C  Compiler resident (small model + skills)":"C  编译器常驻（小模型 + skills）",
-           "UP/DOWN Navigate  ENTER Select  1-14 Quick select":"↑↓ 选择  回车 确认  1-14 快速选择","D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q":"D 部署  R 删除  E 独占 S swap M mmap G 内存上限 K Skills C 编译器常驻 A 桌面控制  P 密码 F 首次部署 L 语言 I 导入 X 导出 Q 退出"})
+           "UP/DOWN Navigate  ENTER Select":"↑↓ 选择  回车 确认","Quick select":"快速选择","D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q":"D 部署  R 删除  E 独占 S swap M mmap G 内存上限 K Skills C 编译器常驻 A 桌面控制  P 密码 F 首次部署 L 语言 I 导入 X 导出 Q 退出"})
 def builtin_key(i):
     return TEXT[i][2] if i<3 else 'image:'+IMG[i-3][2] if i<11 else 'upscale'
 def visible_indices(): return [] if PORTABLE else [i for i in range(12) if admin.visible(builtin_key(i))]
+def model_entries():
+    # Dynamic sections: every deployed model goes to its own category,
+    # no fixed slots. Returns [(sel,kind,name,detail,state)] in display
+    # order; sel keeps legacy ids (builtin 0-11, custom 27+j).
+    rows=custom_rows(); vis=set(visible_indices()); out=[]
+    def customs(kind):
+        return [(27+j,kind,name,detail or kind,state) for j,(ident,k,name,state,detail) in enumerate(rows) if k==kind]
+    if not PORTABLE:
+        out+=[(i,"text",TEXT[i][0],TEXT[i][1],"READY") for i in range(3) if i in vis]
+    out+=customs("text")
+    if not PORTABLE:
+        out+=[(j+3,"image",IMG[j][0],IMG[j][1],"READY") for j in range(8) if j+3 in vis]
+    out+=customs("image")
+    out+=customs("video")
+    if not PORTABLE and 11 in vis:
+        out+=[(11,"upscale","Image upscaler 4x-UltraSharp (single / batch)","","READY")]
+    out+=customs("upscale")
+    out+=[(27+j,kind,name,detail or kind,state) for j,(ident,kind,name,state,detail) in enumerate(rows) if kind not in ("text","image","video","upscale")]
+    return out
 def t(s):
     if lang()!="zh": return s
     for k in sorted(ZH,key=len,reverse=True): s=s.replace(k,ZH[k])
@@ -166,37 +185,24 @@ def render(sel,msg=""):
     row("Deployment: PORTABLE (deployed models only)" if PORTABLE else "Deployment: VERIFIED")
     row(f"Storage: {free.free/1e9:.0f}G free / {free.total/1e9:.0f}G total")
     row("Inference: llama.cpp | API 127.0.0.1:8765 | one model"); line()
-    if PORTABLE:
-        if rows:
-            row("DEPLOYED MODELS")
-            for j,(ident,kind,name,state) in enumerate(rows):
-                row(("> " if sel==27+j else "  ")+f"{j+1}  {name}")
-                row(f"      {kind}  |  {state}")
-        else:
-            row("No models deployed yet - use D to deploy a model")
+    entries=model_entries()
+    if entries:
+        heads={"text":"TEXT MODELS","image":"IMAGE MODELS (stable-diffusion.cpp)","video":"VIDEO MODELS","upscale":"IMAGE UPSCALER"}
+        cur=None
+        for n,(sel_id,kind,name,detail,state) in enumerate(entries,1):
+            if kind!=cur:
+                if cur is not None: line()
+                row(heads.get(kind,"OTHER MODELS")); cur=kind
+            row(("> " if sel==sel_id else "  ")+f"{n}  {name}")
+            row(f"      {detail}  |  {state}" if detail else f"      {state}")
         line()
     else:
-        row("TEXT MODELS")
-        for i,(n,d,_) in enumerate(TEXT):
-            if not admin.visible(builtin_key(i)): continue
-            row(("> " if sel==i else "  ")+f"{i+1}  {n}"); row(f"      {d}  |  READY")
-        line(); row("IMAGE MODELS (stable-diffusion.cpp)")
-        for j,(n,d,_) in enumerate(IMG):
-            i=j+3
-            if not admin.visible(builtin_key(i)): continue
-            row(("> " if sel==i else "  ")+f"{i+1}  {n}"); row(f"      {d}  |  READY")
-        if rows:
-            line(); row("CUSTOM MODELS")
-            for j,(ident,kind,name,state) in enumerate(rows):
-                row(("> " if sel==27+j else "  ")+f"C{j+1}  {name}")
-                row(f"      {kind}  |  {state}")
-        line(); row("IMAGE UPSCALER")
-        if admin.visible('upscale'): row(("> " if sel==11 else "  ")+"12  Image upscaler 4x-UltraSharp (single / batch)  |  READY")
-        line()
+        row("No models deployed yet - use D to deploy a model"); line()
     swap_label="RAM-sized pagefile" if port.WINDOWS else "system managed"
     items=[(21,"D  Deploy new model")]+([(1000,"R  Delete model")] if (rows or not PORTABLE) else [])+[(12,f"E  Exclusive mode (pause NAS services for AI)  |  OFF"),(17,f"S  Auto swap ({swap_label})  |  {'ON' if st.get('auto_swap',True) else 'OFF'}"),(18,f"M  mmap (all text/image/upscale/video models)  |  {'ON' if st.get('mmap',True) else 'OFF'}"),(25,f"G  Memory cap (image models max RAM)  |  {memory_cap.format_cap(memory_cap.load_cap_gb())}"),(26,"K  Skills (prompt skills for text chat)"),(1001,"C  Compiler resident (small model + skills)"),(1002,"A  Desktop control (local agent)"),(13,"13  Stop inference" if PORTABLE else "13  Stop inference and safely unmount AI disk"),(19,"F  First-run setup / dependencies"),(20,f"L  Interface Language  |  {'Chinese' if lang()=='zh' else 'English'}"),(23,"I  Import host storage ZIP"),(24,"X  Export host storage ZIP"),(15,"Q  Exit menu"),(16,f"P  Change launch password  |  {pw_state()}")]
     for i,s in items: row(("> " if sel==i else "  ")+s)
-    line(); row("UP/DOWN Navigate  ENTER Select  1-14 Quick select"); row("D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q"); line()
+    qn=len(model_entries())
+    line(); row(f"UP/DOWN Navigate  ENTER Select" + (f"  1-{qn} Quick select" if qn else "")); row("D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q"); line()
     if msg:
         print()
         for text in ui_text.wrap_text(t(msg),max(20,ui_text.terminal_columns()-1)): print(text)
@@ -205,7 +211,7 @@ def custom_rows():
     p=subprocess.run([sys.executable,"-B",str(ROOT/"deploy-model.py"),"--list"],capture_output=True,text=True)
     if p.returncode:
         return []
-    rows=[line.split("\t",3) for line in p.stdout.splitlines() if line.count("\t")==3]
+    rows=[(line.split("\t",4)+[""])[:5] for line in p.stdout.splitlines() if line.count("\t")>=3]
     if PORTABLE:
         rank={"text":0,"image":1,"upscale":2,"video":3}
         rows.sort(key=lambda r: rank.get(r[1],4))
@@ -215,7 +221,7 @@ def custom_action(sel):
     rows=custom_rows()
     idx=sel-27
     if not 0<=idx<len(rows): return 0
-    ident,kind,name,state=rows[idx]
+    ident,kind,name,state=rows[idx][:4]
     if state!="READY":
         print("Model is not installed or failed verification:",name)
         print("Press D and deploy the same display name again to download/copy it."); input("Enter..."); return 1
@@ -258,13 +264,13 @@ def act(sel):
     if sel==16: return firstrun("--password-set")
     return 0
 def main():
-    if "--preview" in sys.argv: render(27 if (PORTABLE and custom_rows()) else 21 if PORTABLE else 0); return 0
+    if "--preview" in sys.argv: render(model_entries()[0][0] if model_entries() else 21); return 0
     if "--dry-run-launch" in sys.argv:
         for i in visible_indices():
             script="chat.py" if i<3 else "image_chat.py" if i<11 else "upscale_chat.py"
             key=TEXT[i][2] if i<3 else IMG[i-3][2] if i<11 else ""
             print("%d -> %s %s"%(i+1,script,key))
-        for ident,kind,name,state in custom_rows():
+        for ident,kind,name,state,*_ in custom_rows():
             print("custom %s -> %s"%(ident,{"text":"chat.py","image":"image_chat.py","upscale":"upscale_chat.py","video":"deploy-model.py --launch"}.get(kind,"unsupported")))
         return 0
     if "--wizard" in sys.argv: wizard(); return 0
@@ -273,9 +279,9 @@ def main():
     if not setup_done():
         wizard()  # marks setup-done on completion; Esc leaves it unset
     if firstrun("--menu-check")!=0: print("First-run check reported problems. Entering menu anyway.")
-    order=visible_indices()+list(range(27,27+len(custom_rows())))+[21]+([1000] if (custom_rows() or not PORTABLE) else [])+[12,17,18,25,26,1001,1002,13,19,20,16,23,24,15]; pos=0; msg=""
+    order=[e[0] for e in model_entries()]+[21]+([1000] if (custom_rows() or not PORTABLE) else [])+[12,17,18,25,26,1001,1002,13,19,20,16,23,24,15]; pos=0; msg=""
     while True:
-        order=visible_indices()+list(range(27,27+len(custom_rows())))+[21]+([1000] if (custom_rows() or not PORTABLE) else [])+[12,17,18,25,26,1001,1002,13,19,20,16,23,24,15]
+        order=[e[0] for e in model_entries()]+[21]+([1000] if (custom_rows() or not PORTABLE) else [])+[12,17,18,25,26,1001,1002,13,19,20,16,23,24,15]
         pos=min(pos,len(order)-1)
         render(order[pos],msg); msg=""
         k=read_key()
@@ -305,11 +311,8 @@ def main():
             if n==1 and msvcrt and msvcrt.kbhit():
                 k2=msvcrt.getwch()
                 if k2.isdigit(): n=10+int(k2)
-            if PORTABLE:
-                if 1<=n<=len(custom_rows()): act(27+n-1)
-            elif 1<=n<=12: act(n-1)
-            elif n==13: act(13)
-            elif n==14: act(13)
+            ents=model_entries()
+            if 1<=n<=len(ents): act(ents[n-1][0])
 if __name__=="__main__": sys.exit(main())
 
 #-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

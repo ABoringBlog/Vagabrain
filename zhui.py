@@ -16,13 +16,16 @@ helptext="""/settings 设置   /settings reply auto|zh|en 回答语言   /settin
 /stop 停止  /back 返回  /quit 退出  /eject 安全卸载  /help 帮助"""
 pairs="""TEXT MODELS (BigMoeOnEdge)|文本模型（BigMoeOnEdge）
 IMAGE MODELS (stable-diffusion.cpp)|图像模型（stable-diffusion.cpp）
+VIDEO MODELS|视频模型
+OTHER MODELS|其他模型
 IMAGE UPSCALER|图像放大
 mmap (all text/image/upscale/video models)|mmap（全部文本/图像/放大/视频模型）
 Import host storage ZIP|导入主机数据 ZIP
 Export host storage ZIP|导出主机数据 ZIP
 Deploy new model|部署新模型
 Delete model|删除模型
-UP/DOWN Navigate  ENTER Select  1-14 Quick select|↑↓ 选择  回车 确认  1-14 快速选择
+UP/DOWN Navigate  ENTER Select|↑↓ 选择  回车 确认
+Quick select|快速选择
 D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q|D 部署  R 删除  E 独占 S swap M mmap G 内存上限 K Skills C 编译器常驻 A 桌面控制  P 密码 F 首次部署 L 语言 I 导入 X 导出 Q 退出
 PORTABLE - no models deployed yet (D to deploy)|便携版 - 尚未部署模型（按 D 部署）
 No models deployed yet - use D to deploy a model|尚未部署模型 - 按 D 部署新模型

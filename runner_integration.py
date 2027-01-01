@@ -245,7 +245,12 @@ def planner_args(tier: str, tier_tokens: Sequence[str], root: str,
         plan = make_plan(dev, scan.spec,
                          budget_override_bytes=cap_bytes,
                          reclaimable_bytes=reclaimable)
-        args = sd_cli_args(plan)
+        # Compute backend: explicit env wins; a probed discrete NVIDIA
+        # GPU means the sd-cli build should run on cuda0 (params still
+        # stream per plan), otherwise CPU (NAS/Mac default).
+        backend = env.get("VAGABRAIN_SD_BACKEND") or (
+            "cuda0" if dev.vram_bytes else "cpu")
+        args = sd_cli_args(plan, backend=backend)
         budget_bytes, cpu_count = plan.budget_bytes, dev.cpu_count
     except NoFeasibleBudget:
         raise

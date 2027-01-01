@@ -179,8 +179,21 @@ style() { if ((color)); then printf '\033[%sm' "$1"; fi; }
 reset() { style 0; }
 line() { printf '+--------------------------------------------------------------------------+\n'; }
 row() { printf '| %-72s |\n' "$1"; }
+custom_section() {
+    # $1=kind; uses/updates global num; sel id = 29+index
+    local want="$1" i marker
+    for i in "${!custom_rows[@]}"; do
+        IFS=$'\t' read -r custom_id custom_type custom_name custom_state custom_detail <<< "${custom_rows[$i]}"
+        [[ "$custom_type" == "$want" ]] || continue
+        num=$((num+1)); marker="  "; [[ "$selected" == "$((29+i))" ]] && marker="> "
+        if [[ "$selected" == "$((29+i))" ]]; then style "1;36"; fi
+        row "$marker$num  ${custom_name}"; reset
+        row "      ${custom_detail:-$custom_type}  |  $custom_state"
+    done
+}
+custom_count() { local c=0 i; for i in "${!custom_rows[@]}"; do IFS=$'\t' read -r _ t _ _ <<< "${custom_rows[$i]}"; [[ "$t" == "$1" ]] && c=$((c+1)); done; echo $c; }
 render_raw() {
-    local i marker state disk status lock
+    local i marker state disk status lock num=0
     if ((color)); then printf '\033[2J\033[H'; fi
     style "1;36"; line; row "MENU"; line; reset
     if ((PORTABLE)); then
@@ -203,15 +216,29 @@ render_raw() {
     row "Inference: BigMoeOnEdge | API 127.0.0.1:8765 | one model"
     line
     if ((PORTABLE)); then
+        num=0
         if ((${#custom_rows[@]})); then
-            row "DEPLOYED MODELS"
-            for i in "${!custom_rows[@]}"; do
-                IFS=$'\t' read -r custom_id custom_type custom_name custom_state <<< "${custom_rows[$i]}"
-                marker="  "; [[ "$selected" == "$((29+i))" ]] && marker="> "
-                if [[ "$selected" == "$((29+i))" ]]; then style "1;36"; fi
-                row "$marker$((i+1))  ${custom_name}"
-                reset
-                row "      $custom_type  |  $custom_state"
+            for sec in text image video upscale other; do
+                case $sec in
+                    text) head="TEXT MODELS (BigMoeOnEdge)";;
+                    image) head="IMAGE MODELS (stable-diffusion.cpp)";;
+                    video) head="VIDEO MODELS";;
+                    upscale) head="IMAGE UPSCALER";;
+                    *) head="OTHER MODELS";;
+                esac
+                if [[ $sec == other ]]; then
+                    shown=0; for i in "${!custom_rows[@]}"; do IFS=$'\t' read -r _ t _ _ <<< "${custom_rows[$i]}"; case $t in text|image|video|upscale) ;; *) shown=1;; esac; done
+                    ((shown)) || continue
+                    ((num>0)) && line; row "$head"
+                    for i in "${!custom_rows[@]}"; do
+                        IFS=$'\t' read -r custom_id custom_type custom_name custom_state custom_detail <<< "${custom_rows[$i]}"
+                        case $custom_type in text|image|video|upscale) continue;; esac
+                        num=$((num+1)); marker="  "; [[ "$selected" == "$((29+i))" ]] && marker="> "
+                        row "$marker$num  ${custom_name}"; row "      ${custom_detail:-$custom_type}  |  $custom_state"
+                    done
+                elif (($(custom_count $sec)>0)); then
+                    ((num>0)) && line; row "$head"; custom_section $sec
+                fi
             done
         else
             row "No models deployed yet - use D to deploy a model"
@@ -219,38 +246,45 @@ render_raw() {
         line
     else
     row "TEXT MODELS (BigMoeOnEdge)"
+    num=0
     for i in 0 1 2; do
         [[ -n "${visible_models[${model_keys[$i]}]:-}" ]] || continue
+        num=$((num+1))
         marker="  "; [[ "$selected" == "$i" ]] && marker="> "
         state="$(model_state "$i")"
         if [[ "$selected" == "$i" ]]; then style "1;36"; fi
-        row "$marker$((i+1))  ${names[$i]}"
+        row "$marker$num  ${names[$i]}"
         reset
         row "      ${details[$i]}  |  $state"
     done
+    custom_section text
     line
     row "IMAGE MODELS (stable-diffusion.cpp)"
-    img_names=("FLUX.1 dev Q5 (max quality, slow)" "RealVisXL V5 (balanced)" "RealVisXL Lightning (fast)" \
-               "Chroma1-HD Q8_0" "Lustify v10 Krea 2 Turbo INT8" "PixelWave FLUX.1-schnell 04 Q8_0" \
-               "bigASP 3 FLUX.2 Klein 9B" "CyberRealistic Pony v18 CoreShift FP32")
+    img_names=("FLUX.1 dev Q5 (max quality, slow)【通用】" "RealVisXL V5 (balanced)【通用】" "RealVisXL Lightning (fast)【通用】" \
+               "Chroma1-HD Q8_0【兼容】" "Lustify v10 Krea 2 Turbo INT8【特化】" "PixelWave FLUX.1-schnell 04 Q8_0【通用】" \
+               "bigASP 3 FLUX.2 Klein 9B【特化】" "CyberRealistic Pony v18 CoreShift FP32【特化】")
     img_details=("20 steps | best quality" "28 steps | photoreal main" "6 steps | quick draft" \
                  "40 steps | Chroma" "8 steps | Krea2" "4 steps | FLUX.1" \
                  "20 steps | FLUX.2" "30 steps | Pony")
     for i in {3..10}; do
         [[ -n "${visible_models[${model_keys[$i]}]:-}" ]] || continue
+        num=$((num+1))
         marker="  "; [[ "$selected" == "$i" ]] && marker="> "
         state="$(image_state "$i")"
         if [[ "$selected" == "$i" ]]; then style "1;36"; fi
-        row "$marker$((i+1))  ${img_names[$((i-3))]}"
+        row "$marker$num  ${img_names[$((i-3))]}"
         reset
         row "      ${img_details[$((i-3))]}  |  $state"
     done
+    custom_section image
+    if (($(custom_count video)>0)); then line; row "VIDEO MODELS"; custom_section video; fi
     line
     row "IMAGE UPSCALER"
     marker="  "; [[ "$selected" == 11 ]] && marker="> "
     if [[ "$selected" == 11 ]]; then style "1;36"; fi
-    if [[ -n "${visible_models[upscale]:-}" ]]; then row "${marker}12  Image upscaler 4x-UltraSharp (single / batch)  |  $(image_state 11)"; fi
+    if [[ -n "${visible_models[upscale]:-}" ]]; then num=$((num+1)); row "${marker}$num  Image upscaler 4x-UltraSharp (single / batch)  |  $(image_state 11)"; fi
     reset
+    custom_section upscale
     line
     fi
     for i in 19 24 12 17 18 25 26 27 28 13 14 22 23 16 20 21 15; do
@@ -279,17 +313,7 @@ render_raw() {
         reset
     done
     line
-    if ((!PORTABLE)) && ((${#custom_rows[@]})); then
-        row "CUSTOM MODELS"
-        for i in "${!custom_rows[@]}"; do
-            IFS=$'\t' read -r custom_id custom_type custom_name custom_state <<< "${custom_rows[$i]}"
-            marker="  "; [[ "$selected" == "$((29+i))" ]] && marker="> "
-            row "${marker}C$((i+1))  ${custom_name}"
-            row "      $custom_type  |  $custom_state"
-        done
-        line
-    fi
-    row "UP/DOWN Navigate  ENTER Select  1-14 Quick select"
+    if ((num>0)); then row "UP/DOWN Navigate  ENTER Select  1-$num Quick select"; else row "UP/DOWN Navigate  ENTER Select"; fi
     row "D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q"
     line
     [[ -z "$message" ]] || printf '\n%s\n' "$message"
@@ -484,14 +508,17 @@ while true; do
         1|2|3|4|5|6|7|8|9)
             follow=""
             IFS= read -rsn1 -t 0.4 follow || true
-            if ((PORTABLE)); then
-                n="$key"; [[ "$follow" =~ ^[0-9]$ ]] && n="${key}${follow}"
-                if ((n>=1 && n<=${#custom_rows[@]})); then selected=$((28+n)); else continue; fi
-            elif [[ "$key" == 1 && "$follow" =~ ^[0-4]$ ]]; then
-                selected=$((10+follow-1))
-                ((selected >= 12)) && selected=$((selected+1))
-            elif [[ "$key" == 1 ]]; then selected=0
-            else selected=$((key-1)); fi;;
+            n="$key"; [[ "$follow" =~ ^[0-9]$ ]] && n="${key}${follow}"
+            vis=()
+            if ((!PORTABLE)); then for i in 0 1 2; do [[ -n "${visible_models[${model_keys[$i]}]:-}" ]] && vis+=("$i"); done; fi
+            for kind in text; do for i in "${!custom_rows[@]}"; do IFS=$'\t' read -r _ t _ _ <<< "${custom_rows[$i]}"; [[ "$t" == "$kind" ]] && vis+=("$((29+i))"); done; done
+            if ((!PORTABLE)); then for i in {3..10}; do [[ -n "${visible_models[${model_keys[$i]}]:-}" ]] && vis+=("$i"); done; fi
+            for kind in image video; do for i in "${!custom_rows[@]}"; do IFS=$'\t' read -r _ t _ _ <<< "${custom_rows[$i]}"; [[ "$t" == "$kind" ]] && vis+=("$((29+i))"); done; done
+            if ((!PORTABLE)) && [[ -n "${visible_models[upscale]:-}" ]]; then vis+=(11); fi
+            for kind in upscale; do for i in "${!custom_rows[@]}"; do IFS=$'\t' read -r _ t _ _ <<< "${custom_rows[$i]}"; [[ "$t" == "$kind" ]] && vis+=("$((29+i))"); done; done
+            for i in "${!custom_rows[@]}"; do IFS=$'\t' read -r _ t _ _ <<< "${custom_rows[$i]}"; case $t in text|image|video|upscale) ;; *) vis+=("$((29+i))");; esac; done
+            if ((n>=1 && n<=${#vis[@]})); then selected="${vis[$((n-1))]}"; else continue; fi
+            ;;
         d|D) selected=19;;
         r|R) selected=24;;
         e|E) selected=12;;
@@ -513,7 +540,7 @@ while true; do
     if ((PORTABLE)) && ((selected<12)); then continue; fi
     if ((!PORTABLE)) && ((selected<12)) && [[ -z "${visible_models[${model_keys[$selected]}]:-}" ]]; then continue; fi
     if ((selected>=29)); then
-        IFS=$'\t' read -r custom_id custom_type custom_name custom_state <<< "${custom_rows[$((selected-29))]}"
+        IFS=$'\t' read -r custom_id custom_type custom_name custom_state custom_detail <<< "${custom_rows[$((selected-29))]}"
         if [[ "$custom_state" != READY ]]; then message="Custom model is not installed or failed verification: $custom_name"; continue; fi
         trap ':' INT
         if [[ "$custom_type" == text ]]; then

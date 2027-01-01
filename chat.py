@@ -277,6 +277,8 @@ class App:
         self.saved="";self.last_failed=""
         if hasattr(curses,"set_escdelay"):curses.set_escdelay(60)
         self.s.keypad(True);self.s.timeout(100)
+        try:sys.stdout.write("\x1b[?2004h");sys.stdout.flush()  # bracketed paste
+        except Exception:pass
         try:curses.curs_set(1)
         except curses.error:pass
         self.accent=curses.A_BOLD
@@ -334,7 +336,7 @@ class App:
         available=max(1,w-10)
         start=0
         while width(self.buf[start:self.cursor])>=available and start<self.cursor:start+=1
-        shown=clip(self.buf[start:],available)
+        shown=clip(self.buf[start:].replace("\n","⏎"),available)
         self.put(h-2,1+width(prefix),shown)
         self.put(h-1,1,"/new  /settings  /mode  /think  /skills  /history  /clear  /back  /help" if w>=72 else "/new  /mode  /skills  /history  /back  /help",curses.A_DIM)
         cy,cx=h-2,min(w-2,1+width(prefix)+width(self.buf[start:self.cursor]))
@@ -627,7 +629,8 @@ class App:
         used=sum(file_input.estimate_tokens(m.get("content","")) for m in self.history)
         prompt,notes=file_input.expand_file_refs(prompt,self.context,used,lang=self.cfg["ui"])
         for n in notes:self.note(n)
-        matched=skillmod.resolve(prompt,getattr(self,"explicit_skill",None))
+        matched=(skillmod.resolve(prompt,self.explicit_skill)
+                 if getattr(self,"explicit_skill",None) else [])  # only explicit skill rewrites
         self.explicit_skill=None
         self.skill_system=skillmod.compose_system(matched)
         if matched:self.note(("Skills: "+", ".join(x["name"] for x in matched)))
@@ -795,7 +798,7 @@ class App:
             self.monitor=not self.monitor
             self.note("Monitor "+("ON" if self.monitor else "OFF")+" | "+self.cpu_status());return
         if op=="/help":
-            self.note("/settings  /settings preset precise|translation|creative|default  /settings strategy auto|sliding|strict  /settings recall on|off (default off)\n/mode /think /context /status /performance /benchmark /system [text|-] /retry /continue /cancel\n/save /history [query] 历史列表（回车看详情 r 继续） /resume [query] 选择历史对话继续 /load [id] /memory [query] /compress /export md|txt|json|zst\n@文件路径 内联文件内容（可多文件/带引号） /skills 列表 /技能名 [消息] 调用 skill（关键词自动匹配） /new 开始新对话（清空上下文，历史保留） /clear New chat | /stop Unload | /back Menu | /quit Exit | /eject Unmount AI | PgUp/PgDn scroll");return
+            self.note("/settings  /settings preset precise|translation|creative|default  /settings strategy auto|sliding|strict  /settings recall on|off (default off)\n/mode /think /context /status /performance /benchmark /system [text|-] /retry /continue /cancel\n/save /history [query] 历史列表（回车看详情 r 继续） /resume [query] 选择历史对话继续 /load [id] /memory [query] /compress /export md|txt|json|zst\n@文件路径 内联文件内容（可多文件/带引号） /skills 列表 /技能名 [消息] 调用 skill（未选不改写） /new 开始新对话（清空上下文，历史保留） /clear New chat | /stop Unload | /back Menu | /quit Exit | /eject Unmount AI | PgUp/PgDn scroll");return
         if op in ("/back","/quit","/stop","/clear","/new","/load","/eject"):
             if op=="/eject" and self.preview:self.note("Preview: eject disabled");return
             if op=="/load":arg=self.lib.load(arg)["id"]
@@ -807,8 +810,8 @@ class App:
             allsk=skillmod.load_skills();dis=skillmod.load_disabled()
             if not allsk:self.note("没有 skills。" if self.cfg["ui"]=="zh" else "No skills.")
             else:self.note("\n".join(skillmod._label(allsk[n],dis,self.cfg["ui"]) for n in sorted(allsk))+
-                ("\n用法：/技能名 [消息] 显式调用；关键词自动匹配；菜单 K 管理启用/禁用。" if self.cfg["ui"]=="zh"
-                 else "\nUse /<skill> [message]; keywords auto-match; menu K manages on/off."))
+                ("\n用法：/技能名 [消息] 显式调用；未选 skill 不改写；菜单 K 管理启用/禁用。" if self.cfg["ui"]=="zh"
+                 else "\nUse /<skill> [message] explicitly; no skill selected = no rewrite; menu K manages on/off."))
             return
         if op=="/save":self.save();self.note(self.session["id"]+" "+(self.saved if self.history else "empty"));return
         if op=="/history":
@@ -877,6 +880,11 @@ class App:
             else:self.message=(compiler_ux.skill_selected_notice(op[1:],lang=self.cfg["ui"],available=compiler.model_available()) if compiler is not None and compiler_ux is not None else "Skill armed: %s"%op[1:])
         else:self.message="Unknown command. Type /help."
     def keypress(self,k):
+        if isinstance(k,tuple) and k and k[0]=="paste":
+            if not self.popup:  # one instruction, blank lines included
+                text=k[1][:max(0,16000-len(self.buf))]
+                self.buf=self.buf[:self.cursor]+text+self.buf[self.cursor:];self.cursor+=len(text)
+            return
         if self.history_keypress(k):return
         if self.popup=="settings":
             rows=self.options()
@@ -953,9 +961,34 @@ class App:
                 v=self.s.get_wch()
                 if not isinstance(v,str):return v
                 seq+=v
+            if seq=="[2":  # possible bracketed-paste start ESC[200~
+                for _ in range(3):
+                    v=self.s.get_wch()
+                    if not isinstance(v,str):break
+                    seq+=v
+                if seq=="[200~":return ("paste",self._read_paste())
+                seq=seq[:2]
         except curses.error:pass
         finally:self.s.timeout(100)
         return {"[A":curses.KEY_UP,"OA":curses.KEY_UP,"[B":curses.KEY_DOWN,"OB":curses.KEY_DOWN}.get(seq,"\x1b")
+    def _read_paste(self):
+        # Collect until ESC[201~; blank lines stay inside the one instruction.
+        buf=[];self.s.timeout(1000)
+        try:
+            while len(buf)<16000:
+                v=self.s.get_wch()
+                if v=="\x1b":
+                    tail=""
+                    for _ in range(5):
+                        c=self.s.get_wch()
+                        if not isinstance(c,str):break
+                        tail+=c
+                    if tail=="[201~":break
+                    buf.append("\x1b"+tail)
+                elif isinstance(v,str):buf.append(v)
+        except curses.error:pass
+        finally:self.s.timeout(100)
+        return "".join(buf).replace("\r\n","\n").replace("\r","\n")
     def run(self):
         try:
             while self.exit_code is None:
@@ -977,6 +1010,7 @@ class App:
                 if not self.stop():raise RuntimeError("Engine still running; close it safely before removing SSD.")
 
 def main():
+    os.environ["VAGABRAIN_UI"]="1"
     if sys.argv[1:]==["--api-worker"]:api_worker();return 0
     if sys.argv[1:]==["--render-preview"]:
         with storage.preview_home(): return port.render_preview(lambda s:App(s,"fast",True))
