@@ -448,7 +448,10 @@ def cli_args(entry, prompt=None, input_image=None):
     kind = entry["type"]
     mmap = setting("mmap")
     if kind == "text":
-        return ["-m", str(model), "--ctx-size", str(entry.get("ctx", 16384)), "--host", "127.0.0.1", "--port", "8765"] + (["--load-mode", "mmap" if mmap else "none"] if os.name == "nt" else (["--mmap"] if mmap else ["--no-mmap"]))
+        # --no-repack: weight repacking allocates a second full-size CPU
+        # buffer (14.4GB for a 32B Q4), defeating mmap streaming on
+        # 8/16GB machines; current llama builds reject --mmap/--no-mmap.
+        return ["-m", str(model), "--ctx-size", str(entry.get("ctx", 16384)), "--host", "127.0.0.1", "--port", "8765", "--load-mode", "mmap" if mmap else "none", "--no-repack"]
     if kind == "image":
         dimension = IMAGE_SIZES.get(entry.get("tier"), 1024)
         args = (["--diffusion-model"] if entry.get("architecture") == "diffusion" else ["-m"]) + [str(model)]
