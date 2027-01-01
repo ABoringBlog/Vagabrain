@@ -197,10 +197,9 @@ def text_command(key, context=16384, dry_run=False):
         return [str(ROOT / "run-model.sh"), key, "--ctx-size", str(context)]
     cmd = [str(text_binary(dry_run)), "-m", str(model), "--ctx-size", str(context),
            "--host", "127.0.0.1", "--port", "8765"]
-    if WINDOWS:
-        cmd += ["--load-mode", "mmap" if settings()["mmap"] else "none"]
-    else:
-        cmd += ["--mmap" if settings()["mmap"] else "--no-mmap"]
+    # --no-repack: weight repacking allocates a second full-size CPU buffer
+    # (14.4GB for a 32B Q4), defeating mmap streaming on 8/16GB machines.
+    cmd += ["--load-mode", "mmap" if settings()["mmap"] else "none", "--no-repack"]
     return cmd
 
 

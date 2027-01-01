@@ -4,13 +4,16 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 export PYTHONDONTWRITEBYTECODE=1
 LOCALAI_DIR="$(python3 -B "$ROOT/local_storage.py" show)" || exit 1
 ENGINE="$ROOT/runtime/bmoe-cli-v0.56.0-linux-x86_64/bmoe-server"
+CUSTOM=0
 case "${1:-}" in
   fast) MODEL="$ROOT/models/qwen36-35b/Qwen3.6-35B-A3B-Uncensored-xCloud-Q4_K_M.gguf";;
   balanced) MODEL="$ROOT/models/qwen38-flash-next/Qwen3.8-Flash-Next-Uncensored.Q3_K_M.gguf";;
   max) MODEL="$ROOT/models/qwen35-397b/Qwen3.5-397B-A17B-Opus-4.6-Reasoning-Uncensored-Q3_K_M.gguf";;
   custom:*)
+    CUSTOM=1
     # Deployed model from the registry (portable USB copy): resolve its
     # relative path against this program folder, wherever it lives.
+    # Dense custom GGUF runs on llama-server, not the MoE engine.
     MODEL="$(python3 -B - "$ROOT" "${1#custom:}" <<'PYEOF'
 import json,sys
 from pathlib import Path
@@ -26,6 +29,7 @@ path=Path(entry["path"])
 print(path if path.is_absolute() else root/path)
 PYEOF
 )" || { echo "Custom text model not found: $1"; exit 1; }
+    ENGINE="$ROOT/runtime/llama/llama-server"
     ;;
   *) echo "Usage: $0 fast|balanced|max|custom:<id>"; exit 2;;
 esac
@@ -52,8 +56,17 @@ mmap_args=()
 if python3 -c 'import json,os,sys; d=json.load(open(sys.argv[1])) if os.path.exists(sys.argv[1]) else {}; sys.exit(0 if d.get("mmap",True) else 1)' "$LOCALAI_DIR/config/memory-settings.json" 2>/dev/null; then mmap_args=(--mmap); else mmap_args=(--no-mmap); fi
 # drop flag if engine does not advertise it (mmap stays engine default)
 if ! "$ENGINE" --help 2>&1 | grep -q -- "${mmap_args[0]}"; then mmap_args=(); fi
-args=(--auto "${mmap_args[@]}" -m "$MODEL" --ctx-size "$context" --host 127.0.0.1 --port 8765)
-if [[ -n "$port_file" ]]; then args+=(--port-file "$port_file"); fi
+if [[ "$CUSTOM" == 1 ]]; then
+  # Dense custom GGUF via llama-server; --no-repack avoids a second
+  # full-size CPU buffer so mmap streaming fits 8/16GB machines.
+  if [[ "${mmap_args[0]:-}" == "--no-mmap" ]]; then load_mode=none; else load_mode=mmap; fi
+  args=(--load-mode "$load_mode" --no-repack -m "$MODEL" --ctx-size "$context" --host 127.0.0.1 --port 8765)
+else
+  args=(--auto "${mmap_args[@]}" -m "$MODEL" --ctx-size "$context" --host 127.0.0.1 --port 8765)
+fi
+if [[ -n "$port_file" ]]; then
+  if [[ "$CUSTOM" == 1 ]]; then printf '8765' > "$port_file"; else args+=(--port-file "$port_file"); fi
+fi
 if [[ -f "$ROOT/cpu_backend.py" ]]; then
   python3 "$ROOT/cpu_backend.py" --brief >&2
 fi
