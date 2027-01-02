@@ -480,7 +480,7 @@ class ModelAdminTest(unittest.TestCase):
 
 class RegressionTest(DeployCase):
     def test_image_companion_still_copied_beside_model(self):
-        src = self.write_src("flux-test.gguf", b"F" * 40)
+        src = self.write_src("flux-test.gguf", b"GGUF" + b"F" * 36)
         vae = self.write_src("ae.safetensors", b"A" * 9)
         rc, _ = self.deploy({"source": str(src), "vae": str(vae)})
         self.assertEqual(rc, 0)

@@ -194,43 +194,70 @@ def text_model_path(key):
     return ROOT / "models" / TEXT_FILES[key]
 
 
-def _identity_forms(value):
-    text = str(value or "").strip().strip('"').replace("\\", "/")
-    name = text.rsplit("/", 1)[-1]
-    stem = name[:-5] if name.lower().endswith(".gguf") else name
-    # Sharded GGUF: name-00001-of-00040.gguf identifies the whole set.
+def _identity_parts(value):
+    """(normalized text, dir parts, stem, shard total or None)."""
     import re
-    unsharded = re.sub(r"-\d{5}-of-\d{5}$", "", stem)
-    return text, name, stem, unsharded
+    text = str(value or "").strip().strip('"').replace("\\", "/").rstrip("/")
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    name = parts[-1] if parts else ""
+    stem = name[:-5] if name.lower().endswith(".gguf") else name
+    m = re.match(r"^(.+)-\d{5}-of-(\d{5})$", stem)
+    if m:
+        return text, parts[:-1], m.group(1), int(m.group(2))
+    return text, parts[:-1], stem, None
+
+
+def _strong_path_verdict(expected_path, candidate):
+    """True/False for path evidence, None if candidate is not a path.
+
+    A candidate naming a file in a directory is strong evidence: it
+    must agree with the expected file's directory (at least the parent
+    directory), base name, and shard total. Same basename in another
+    directory, or a shard set with a different total, conflicts.
+    """
+    text, dirs, stem, total = _identity_parts(candidate)
+    if not dirs or not stem:
+        return None
+    _, exp_dirs, exp_stem, exp_total = _identity_parts(expected_path)
+    if stem != exp_stem or total != exp_total:
+        return False
+    # Directory agreement: parent and grandparent (when reported)
+    # must match; the mount root above them may differ. Same parent
+    # name under a different grandparent is a different directory.
+    if not exp_dirs:
+        return False
+    n = min(2, len(dirs), len(exp_dirs))
+    return dirs[-n:] == exp_dirs[-n:]
 
 
 def model_identity_matches(expected_path, key, candidates):
     """True only if a serving engine identifies as the expected model.
 
     candidates: ids/paths reported by the engine (/v1/models id,
-    /props model_path/alias). A foreign service on the port (another
-    tier, another shard set) must not match.
+    /props model_path/alias). Strong evidence (a reported file path)
+    decides alone: any conflicting path rejects, however many weak
+    ids agree, and a matching path accepts. Weak evidence (exact key
+    alias, exact file stem / unsharded set name) only counts when no
+    path is reported; substring/display-name resemblance never does.
     """
-    exp_text, exp_name, exp_stem, exp_unsharded = _identity_forms(expected_path)
+    _, _, exp_stem, _ = _identity_parts(expected_path)
     aliases = {key, key[7:] if key.startswith("custom:") else key}
+    weak_ok = strong_ok = False
     for cand in candidates or []:
-        text, name, stem, unsharded = _identity_forms(cand)
-        if not text:
+        verdict = _strong_path_verdict(expected_path, cand)
+        if verdict is False:
+            return False
+        if verdict is True:
+            strong_ok = True
             continue
+        text, _, stem, total = _identity_parts(cand)
         if text in aliases:
-            return True
-        if name and name == exp_name:
-            return True
-        if unsharded and unsharded == exp_unsharded:
-            return True
-        if "/" in text and exp_text.endswith("/" + text):
-            return True
-        # Display-name ids (e.g. "Qwen3.6-35B-A3B" for the fast file):
-        # require a digit so generic words cannot match every model.
-        if len(stem) >= 8 and any(c.isdigit() for c in stem) and \
-                (stem in exp_stem or exp_stem in stem):
-            return True
-    return False
+            weak_ok = True
+        elif stem and stem == exp_stem and total is None:
+            # Exact stem / unsharded set name. A bare shard filename
+            # without directory cannot prove which set it belongs to.
+            weak_ok = True
+    return strong_ok or weak_ok
 
 
 def text_command(key, context=16384, dry_run=False):

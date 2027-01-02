@@ -51,7 +51,7 @@ def save_lang(v):
     try: d=json.loads(p.read_text(encoding="utf-8"))
     except Exception: pass
     d["ui"]=v; safe_write_text(p,json.dumps(d,ensure_ascii=False))
-ZH.update({"UNVERIFIED":"未验证","SIZE MISMATCH":"大小不符","DOWNLOADING":"下载中","Deployment: NOT VERIFIED":"部署状态：未验证","Deployment: PARTIAL - see model states":"部署状态：部分完成 - 见模型状态","DEPLOYED MODELS":"已部署模型","No models deployed yet - use D to deploy a model":"尚未部署模型 - 按 D 部署新模型","Deployment: PORTABLE (deployed models only)":"部署状态：便携版（仅已部署模型）","Stop inference":"停止推理","CUSTOM MODELS":"已部署模型","VIDEO MODELS":"视频模型","OTHER MODELS":"其他模型"})
+ZH.update({"UNVERIFIED":"未验证","SIZE MISMATCH":"大小不符","HASH MISMATCH":"哈希不符","DOWNLOADING":"下载中","Deployment: NOT VERIFIED":"部署状态：未验证","Deployment: PARTIAL - see model states":"部署状态：部分完成 - 见模型状态","DEPLOYED MODELS":"已部署模型","No models deployed yet - use D to deploy a model":"尚未部署模型 - 按 D 部署新模型","Deployment: PORTABLE (deployed models only)":"部署状态：便携版（仅已部署模型）","Stop inference":"停止推理","CUSTOM MODELS":"已部署模型","VIDEO MODELS":"视频模型","OTHER MODELS":"其他模型"})
 ZH.update({"Import host storage ZIP":"导入主机数据 ZIP", "Export host storage ZIP":"导出主机数据 ZIP",
            "Deploy new model":"部署新模型", "Delete model":"删除模型", "K  Skills (prompt skills for text chat)":"K  Skills（文本对话提示词技能）","C  Compiler resident (small model + skills)":"C  编译器常驻（小模型 + skills）",
            "UP/DOWN Navigate  ENTER Select":"↑↓ 选择  回车 确认","Quick select":"快速选择","D Deploy  R Delete  E/S/M/G/K/C/A  P/F/L/I/X/Q":"D 部署  R 删除  E 独占 S swap M mmap G 内存上限 K Skills C 编译器常驻 A 桌面控制  P 密码 F 首次部署 L 语言 I 导入 X 导出 Q 退出"})
@@ -59,10 +59,14 @@ def builtin_key(i):
     return TEXT[i][2] if i<3 else 'image:'+IMG[i-3][2] if i<11 else 'upscale'
 def visible_indices(): return [] if PORTABLE else [i for i in range(12) if admin.visible(builtin_key(i))]
 # Built-in component files with exact sizes (mirrors the Linux menu).
-# READY requires every component present at exact size AND a SHA256
-# verification record (config/model-verification.json, written by
-# --verify-models) still matching size+mtime. Size-correct but never
-# hashed is UNVERIFIED, never READY.
+# READY requires every component present at exact size AND verified
+# against a trusted expected SHA256 in config/model-manifest.json
+# (shipped/reviewed separately; never generated from the files on
+# disk). --verify-models hashes files, compares with the manifest,
+# and records the outcome in config/model-verification.json. With no
+# manifest entry a file can only be UNVERIFIED (fingerprint recorded
+# at most), however the record was produced; a hash that disagrees
+# with the manifest is HASH MISMATCH and refuses launch.
 _COMMON=[("models/flux1-dev/t5-v1_1-xxl-encoder-Q5_K_S.gguf",3293271232),
          ("models/flux1-dev/clip_l.safetensors",246144152),
          ("models/flux1-dev/ae.safetensors",335304388)]
@@ -84,15 +88,28 @@ BUILTIN_FILES={
  "image:pony":[("models/cyberrealistic-pony/cyberrealisticPony_v180Coreshift-fp32.safetensors",13875718752)],
  "upscale":[("models/upscaler/4x-UltraSharp.pth",66961958)],
 }
-def _verification_records(root):
+def _json_dict(path):
     try:
-        data=json.loads((root/"config/model-verification.json").read_text(encoding="utf-8"))
+        data=json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data,dict) else {}
     except Exception:
         return {}
+def _verification_records(root):
+    return _json_dict(root/"config/model-verification.json")
+def _trusted_manifest(root):
+    # {rel: {"size": int, "sha256": hex}} or {rel: hex}. Only entries
+    # with a well-formed sha256 count as trusted expectations.
+    out={}
+    for rel,entry in _json_dict(root/"config/model-manifest.json").items():
+        sha=entry.get("sha256") if isinstance(entry,dict) else entry
+        if isinstance(sha,str) and len(sha)==64 and all(c in "0123456789abcdefABCDEF" for c in sha):
+            out[rel]={"sha256":sha.lower(),
+                      "size":entry.get("size") if isinstance(entry,dict) else None}
+    return out
 def builtin_state(key,root=None):
     root=ROOT if root is None else Path(root)
-    records=_verification_records(root); unverified=False
+    records=_verification_records(root); manifest=_trusted_manifest(root)
+    unverified=False
     for spec in BUILTIN_FILES.get(key,[]):
         rel,sizes=spec[0],spec[1:]
         path=root/rel
@@ -104,11 +121,18 @@ def builtin_state(key,root=None):
         st=path.stat()
         if st.st_size not in sizes:
             return "SIZE MISMATCH"
+        expected=manifest.get(rel)
+        if expected is None:
+            unverified=True; continue
+        if expected["size"] is not None and expected["size"]!=st.st_size:
+            return "HASH MISMATCH"
         rec=records.get(rel)
         if not (isinstance(rec,dict) and rec.get("size")==st.st_size
-                and rec.get("mtime")==int(st.st_mtime)
-                and isinstance(rec.get("sha256"),str) and len(rec["sha256"])==64):
-            unverified=True
+                and rec.get("mtime_ns")==st.st_mtime_ns
+                and isinstance(rec.get("sha256"),str)):
+            unverified=True; continue
+        if rec["sha256"].lower()!=expected["sha256"]:
+            return "HASH MISMATCH"
     return "UNVERIFIED" if unverified else "READY"
 def deployment_state(root=None):
     root=ROOT if root is None else Path(root)
@@ -125,26 +149,42 @@ def deployment_state(root=None):
         return "VERIFIED"
     return "PARTIAL - see model states"
 def verify_models(root=None):
-    # Explicit, opt-in full SHA256 pass over built-in files that are
-    # present at exact size; writes the records builtin_state checks.
+    # Explicit, opt-in full SHA256 pass over built-in files present at
+    # exact size, compared against the trusted manifest. A file with
+    # no manifest entry only gets its fingerprint recorded (state
+    # stays UNVERIFIED); a disagreement is HASH MISMATCH, recorded as
+    # such, and makes the command fail.
     root=ROOT if root is None else Path(root)
-    records=_verification_records(root); done=skipped=0
+    records=_verification_records(root); manifest=_trusted_manifest(root)
+    verified=fingerprinted=mismatch=skipped=0; seen=set()
     for key,specs in BUILTIN_FILES.items():
         for spec in specs:
-            rel,sizes=spec[0],spec[1:]; path=root/rel
+            rel,sizes=spec[0],spec[1:]
+            if rel in seen: continue
+            seen.add(rel); path=root/rel
             if not path.is_file() or path.stat().st_size not in sizes:
                 print("skip (missing/size):",rel); skipped+=1; continue
             print("hashing",rel,"...",flush=True)
             h=hashlib.sha256()
             with open(path,"rb") as f:
                 for block in iter(lambda:f.read(8*1024*1024),b""): h.update(block)
-            st=path.stat()
-            records[rel]={"size":st.st_size,"mtime":int(st.st_mtime),"sha256":h.hexdigest()}
-            done+=1
+            st=path.stat(); digest=h.hexdigest()
+            records[rel]={"size":st.st_size,"mtime_ns":st.st_mtime_ns,"sha256":digest}
+            expected=manifest.get(rel)
+            if expected is None:
+                print("fingerprint only (no trusted manifest entry):",rel)
+                fingerprinted+=1
+            elif digest!=expected["sha256"] or \
+                    (expected["size"] is not None and expected["size"]!=st.st_size):
+                print("HASH MISMATCH:",rel); mismatch+=1
+            else:
+                print("verified against manifest:",rel); verified+=1
     safe_write_text(root/"config/model-verification.json",
                     json.dumps(records,ensure_ascii=False,indent=2)+"\n")
-    print("verified %d file(s), skipped %d"%(done,skipped))
-    return 0 if done else 1
+    print("verified %d, fingerprint-only %d, HASH MISMATCH %d, skipped %d"
+          %(verified,fingerprinted,mismatch,skipped))
+    if mismatch: return 1
+    return 0 if verified+fingerprinted else 1
 def model_entries():
     # Dynamic sections: every deployed model goes to its own category,
     # no fixed slots. Returns [(sel,kind,name,detail,state)] in display

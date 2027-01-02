@@ -440,9 +440,16 @@ def entry_state(entry):
                 verify(path, size)
         else:
             verify(model_path(entry), entry.get("size"))
+        # A .gguf primary must at least carry the GGUF magic; a same-
+        # size placeholder file is not a model. (Full integrity is the
+        # deploy-time SHA256, not rehashed per menu render.)
+        primary = model_path(entry)
+        if primary.suffix.lower() == ".gguf":
+            with open(primary, "rb") as f:
+                if f.read(4) != b"GGUF":
+                    return "NOT INSTALLED"
         # Sharded GGUF: every shard must exist, not just the first one
         # named in the registry (missing shards are not READY).
-        primary = model_path(entry)
         m = re.match(r"^(.+)-(\d{5})-of-(\d{5})(\.gguf)$", primary.name, re.I)
         if m:
             total = int(m.group(3))

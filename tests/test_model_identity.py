@@ -36,8 +36,39 @@ class IdentityMatchTests(unittest.TestCase):
         for cand in (self.FAST,
                      "models/qwen36-35b/Qwen3.6-35B-A3B-Uncensored-xCloud-Q4_K_M.gguf",
                      "Qwen3.6-35B-A3B-Uncensored-xCloud-Q4_K_M.gguf",
-                     "Qwen3.6-35B-A3B", "fast"):
+                     "fast"):
             self.assertTrue(port.model_identity_matches(self.FAST, "fast", [cand]), cand)
+
+    def test_strong_path_conflict_beats_weak_id(self):
+        # Dot counterexample: /props model_path names another model
+        # while /v1/models id says "fast" -- conflict must reject.
+        self.assertFalse(port.model_identity_matches(
+            self.FAST, "fast",
+            ["fast", "/ai/models/qwen38-flash-next/Qwen3.8-Flash-Next-Uncensored.Q3_K_M.gguf"]))
+        self.assertFalse(port.model_identity_matches(
+            self.FAST, "fast",
+            [self.FAST, "/ai/models/qwen38-flash-next/Qwen3.8-Flash-Next-Uncensored.Q3_K_M.gguf"]))
+
+    def test_same_basename_other_directory_rejected(self):
+        self.assertFalse(port.model_identity_matches(
+            self.FAST, "fast",
+            ["/elsewhere/Qwen3.6-35B-A3B-Uncensored-xCloud-Q4_K_M.gguf"]))
+        self.assertFalse(port.model_identity_matches(
+            "/ai/models/demo-c/demo-c-Q4_K_M-00001-of-00040.gguf",
+            "custom:demo-c", ["/tmp/demo-c/demo-c-Q4_K_M-00001-of-00040.gguf"]))
+
+    def test_substring_display_id_rejected(self):
+        self.assertFalse(port.model_identity_matches(
+            self.FAST, "fast", ["Qwen3.6-35B-A3B"]))
+
+    def test_shard_total_must_match(self):
+        expected = "/ai/models/demo-c/demo-c-Q4_K_M-00001-of-00040.gguf"
+        self.assertFalse(port.model_identity_matches(
+            expected, "custom:demo-c",
+            ["/ai/models/demo-c/demo-c-Q4_K_M-00001-of-00027.gguf"]))
+        self.assertTrue(port.model_identity_matches(
+            expected, "custom:demo-c",
+            ["/ai/models/demo-c/demo-c-Q4_K_M-00002-of-00040.gguf"]))
 
     def test_wrong_tier_rejected(self):
         self.assertFalse(port.model_identity_matches(
@@ -141,19 +172,60 @@ class BuiltinStateTests(unittest.TestCase):
             self._sparse(root, rel, size)
             self.assertEqual(self.menu.builtin_state("upscale", root), "UNVERIFIED")
 
-    def test_verified_record_allows_ready_and_stale_record_rejected(self):
+    def _write(self, root, name, data):
+        (root / "config").mkdir(exist_ok=True)
+        (root / "config" / name).write_text(json.dumps(data))
+
+    def test_forged_record_without_manifest_never_ready(self):
+        # Dot counterexample: a*64 record + size + mtime must not pass.
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             rel, size = self.menu.BUILTIN_FILES["upscale"][0]
             path = self._sparse(root, rel, size)
-            (root / "config").mkdir()
-            record = {rel: {"size": size, "mtime": int(path.stat().st_mtime),
-                            "sha256": "a" * 64}}
-            (root / "config/model-verification.json").write_text(json.dumps(record))
-            self.assertEqual(self.menu.builtin_state("upscale", root), "READY")
-            record[rel]["mtime"] += 10
-            (root / "config/model-verification.json").write_text(json.dumps(record))
+            self._write(root, "model-verification.json",
+                        {rel: {"size": size, "mtime_ns": path.stat().st_mtime_ns,
+                               "sha256": "a" * 64}})
             self.assertEqual(self.menu.builtin_state("upscale", root), "UNVERIFIED")
+            # verify_models without a manifest only fingerprints.
+            self.assertEqual(self.menu.verify_models(root), 0)
+            self.assertEqual(self.menu.builtin_state("upscale", root), "UNVERIFIED")
+
+    def test_manifest_verified_ready_and_mismatch_rejected(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rel, size = self.menu.BUILTIN_FILES["upscale"][0]
+            path = root / rel
+            path.parent.mkdir(parents=True)
+            data = b"\x01" * size
+            path.write_bytes(data)
+            self._write(root, "model-manifest.json",
+                        {rel: {"size": size,
+                               "sha256": hashlib.sha256(data).hexdigest()}})
+            self.assertEqual(self.menu.builtin_state("upscale", root), "UNVERIFIED")
+            self.assertEqual(self.menu.verify_models(root), 0)
+            self.assertEqual(self.menu.builtin_state("upscale", root), "READY")
+            # Same-size tamper, mtime restored to the same second but
+            # different nanoseconds: no longer READY.
+            st = path.stat()
+            path.write_bytes(b"\x02" * size)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
+            self.assertNotEqual(self.menu.builtin_state("upscale", root), "READY")
+            # Re-verifying the corrupt file: HASH MISMATCH, rc != 0.
+            self.assertNotEqual(self.menu.verify_models(root), 0)
+            self.assertEqual(self.menu.builtin_state("upscale", root), "HASH MISMATCH")
+
+    def test_record_disagreeing_with_manifest_is_hash_mismatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rel, size = self.menu.BUILTIN_FILES["upscale"][0]
+            path = self._sparse(root, rel, size)
+            self._write(root, "model-manifest.json",
+                        {rel: {"size": size, "sha256": "b" * 64}})
+            self._write(root, "model-verification.json",
+                        {rel: {"size": size, "mtime_ns": path.stat().st_mtime_ns,
+                               "sha256": "a" * 64}})
+            self.assertEqual(self.menu.builtin_state("upscale", root), "HASH MISMATCH")
 
     def test_deployment_never_verified_without_evidence(self):
         with tempfile.TemporaryDirectory() as d:
@@ -168,8 +240,10 @@ class BuiltinStateTests(unittest.TestCase):
             rel, size = self.menu.BUILTIN_FILES["upscale"][0]
             path = self._sparse(root, rel, size)
             (root / "config").mkdir(exist_ok=True)
+            (root / "config/model-manifest.json").write_text(json.dumps(
+                {rel: {"size": size, "sha256": "b" * 64}}))
             (root / "config/model-verification.json").write_text(json.dumps(
-                {rel: {"size": size, "mtime": int(path.stat().st_mtime),
+                {rel: {"size": size, "mtime_ns": path.stat().st_mtime_ns,
                        "sha256": "b" * 64}}))
             with mock.patch.object(self.menu.admin, "visible",
                                    lambda key: key == "upscale"):
@@ -184,13 +258,22 @@ class CustomEntryStateTests(unittest.TestCase):
     def test_missing_shards_rejected_complete_set_ready(self):
         with tempfile.TemporaryDirectory() as d:
             first = Path(d) / "demo-Q4_K_M-00001-of-00003.gguf"
-            first.write_bytes(b"x" * 16)
+            first.write_bytes(b"GGUF" + b"\x00" * 12)
             entry = {"id": "demo", "type": "text", "name": "demo",
                      "path": str(first)}
             self.assertEqual(self.deploy.entry_state(entry), "NOT INSTALLED")
             for i in (2, 3):
-                (Path(d) / ("demo-Q4_K_M-%05d-of-00003.gguf" % i)).write_bytes(b"x" * 16)
+                (Path(d) / ("demo-Q4_K_M-%05d-of-00003.gguf" % i)).write_bytes(
+                    b"GGUF" + b"\x00" * 12)
             self.assertEqual(self.deploy.entry_state(entry), "READY")
+
+    def test_fake_gguf_header_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "demo.gguf"
+            fake.write_bytes(b"x" * 16)
+            self.assertEqual(self.deploy.entry_state(
+                {"id": "demo", "type": "text", "name": "demo",
+                 "path": str(fake)}), "NOT INSTALLED")
 
     def test_zero_byte_and_missing_component_rejected(self):
         with tempfile.TemporaryDirectory() as d:
@@ -200,7 +283,7 @@ class CustomEntryStateTests(unittest.TestCase):
                 {"id": "e", "type": "text", "name": "e", "path": str(empty)}),
                 "NOT INSTALLED")
             main = Path(d) / "main.gguf"
-            main.write_bytes(b"x" * 16)
+            main.write_bytes(b"GGUF" + b"\x00" * 12)
             entry = {"id": "m", "type": "image", "name": "m", "path": str(main),
                      "files": [{"path": str(main), "size": 16},
                                {"path": str(Path(d) / "vae.safetensors"), "size": 8}]}
