@@ -60,7 +60,10 @@ def builtin_key(i):
 def visible_indices(): return [] if PORTABLE else [i for i in range(12) if admin.visible(builtin_key(i))]
 # Built-in component files with exact sizes (mirrors the Linux menu).
 # READY requires every component present at exact size AND verified
-# against a trusted expected SHA256 in config/model-manifest.json
+# against a trusted expected SHA256 in config/model-integrity-manifest.json
+# (NOT config/model-manifest.json: that path is firstrun's deployment
+# list of built-in text models, a JSON list; shipping a dict there
+# breaks first install)
 # (shipped/reviewed separately; never generated from the files on
 # disk). --verify-models hashes files, compares with the manifest,
 # and records the outcome in config/model-verification.json. With no
@@ -97,15 +100,28 @@ def _json_dict(path):
 def _verification_records(root):
     return _json_dict(root/"config/model-verification.json")
 def _trusted_manifest(root):
-    # {rel: {"size": int, "sha256": hex}} or {rel: hex}. Only entries
+    # {rel: {"size": int, "sha256": hex}}, {rel: hex}, or
+    # {rel: [entry, ...]} when one path has several legitimate
+    # versions distinguished by size/revision. Returns
+    # {rel: [{"size": int|None, "sha256": hex}, ...]}. Only entries
     # with a well-formed sha256 count as trusted expectations.
     out={}
-    for rel,entry in _json_dict(root/"config/model-manifest.json").items():
-        sha=entry.get("sha256") if isinstance(entry,dict) else entry
-        if isinstance(sha,str) and len(sha)==64 and all(c in "0123456789abcdefABCDEF" for c in sha):
-            out[rel]={"sha256":sha.lower(),
-                      "size":entry.get("size") if isinstance(entry,dict) else None}
+    for rel,entry in _json_dict(root/"config/model-integrity-manifest.json").items():
+        for item in (entry if isinstance(entry,list) else [entry]):
+            sha=item.get("sha256") if isinstance(item,dict) else item
+            if isinstance(sha,str) and len(sha)==64 and all(c in "0123456789abcdefABCDEF" for c in sha):
+                out.setdefault(rel,[]).append(
+                    {"sha256":sha.lower(),
+                     "size":item.get("size") if isinstance(item,dict) else None})
     return out
+def _manifest_entry(manifest,rel,size):
+    # Trusted entry for this exact version, or None when the manifest
+    # has no entry for this size (another legitimate version at the
+    # same path is UNVERIFIED, never HASH MISMATCH).
+    for entry in manifest.get(rel,[]):
+        if entry["size"] is None or entry["size"]==size:
+            return entry
+    return None
 def builtin_state(key,root=None):
     root=ROOT if root is None else Path(root)
     records=_verification_records(root); manifest=_trusted_manifest(root)
@@ -121,11 +137,9 @@ def builtin_state(key,root=None):
         st=path.stat()
         if st.st_size not in sizes:
             return "SIZE MISMATCH"
-        expected=manifest.get(rel)
+        expected=_manifest_entry(manifest,rel,st.st_size)
         if expected is None:
             unverified=True; continue
-        if expected["size"] is not None and expected["size"]!=st.st_size:
-            return "HASH MISMATCH"
         rec=records.get(rel)
         if not (isinstance(rec,dict) and rec.get("size")==st.st_size
                 and rec.get("mtime_ns")==st.st_mtime_ns
@@ -170,12 +184,11 @@ def verify_models(root=None):
                 for block in iter(lambda:f.read(8*1024*1024),b""): h.update(block)
             st=path.stat(); digest=h.hexdigest()
             records[rel]={"size":st.st_size,"mtime_ns":st.st_mtime_ns,"sha256":digest}
-            expected=manifest.get(rel)
+            expected=_manifest_entry(manifest,rel,st.st_size)
             if expected is None:
-                print("fingerprint only (no trusted manifest entry):",rel)
+                print("fingerprint only (no trusted manifest entry for this size):",rel)
                 fingerprinted+=1
-            elif digest!=expected["sha256"] or \
-                    (expected["size"] is not None and expected["size"]!=st.st_size):
+            elif digest!=expected["sha256"]:
                 print("HASH MISMATCH:",rel); mismatch+=1
             else:
                 print("verified against manifest:",rel); verified+=1

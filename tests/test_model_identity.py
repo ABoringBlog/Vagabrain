@@ -199,7 +199,7 @@ class BuiltinStateTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             data = b"\x01" * size
             path.write_bytes(data)
-            self._write(root, "model-manifest.json",
+            self._write(root, "model-integrity-manifest.json",
                         {rel: {"size": size,
                                "sha256": hashlib.sha256(data).hexdigest()}})
             self.assertEqual(self.menu.builtin_state("upscale", root), "UNVERIFIED")
@@ -220,7 +220,7 @@ class BuiltinStateTests(unittest.TestCase):
             root = Path(d)
             rel, size = self.menu.BUILTIN_FILES["upscale"][0]
             path = self._sparse(root, rel, size)
-            self._write(root, "model-manifest.json",
+            self._write(root, "model-integrity-manifest.json",
                         {rel: {"size": size, "sha256": "b" * 64}})
             self._write(root, "model-verification.json",
                         {rel: {"size": size, "mtime_ns": path.stat().st_mtime_ns,
@@ -240,7 +240,7 @@ class BuiltinStateTests(unittest.TestCase):
             rel, size = self.menu.BUILTIN_FILES["upscale"][0]
             path = self._sparse(root, rel, size)
             (root / "config").mkdir(exist_ok=True)
-            (root / "config/model-manifest.json").write_text(json.dumps(
+            (root / "config/model-integrity-manifest.json").write_text(json.dumps(
                 {rel: {"size": size, "sha256": "b" * 64}}))
             (root / "config/model-verification.json").write_text(json.dumps(
                 {rel: {"size": size, "mtime_ns": path.stat().st_mtime_ns,
@@ -249,6 +249,71 @@ class BuiltinStateTests(unittest.TestCase):
                                    lambda key: key == "upscale"):
                 self.assertEqual(self.menu.deployment_state(root), "VERIFIED")
 
+
+
+class ManifestPathCollisionTests(unittest.TestCase):
+    """Dot P0 (2027-01-02): the trusted-SHA dict must not ship at
+    config/model-manifest.json, firstrun's deployment list path."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.menu = load("ai_win_manifest_test", "ai-win.py")
+
+    def test_shipped_manifests_do_not_collide(self):
+        # Deployment list path: absent in repo (supplied by the SSD
+        # deployment) or a list, never the trusted-SHA dict.
+        deploy = ROOT / "config/model-manifest.json"
+        if deploy.exists():
+            self.assertIsInstance(json.loads(deploy.read_text()), list)
+        integrity = json.loads(
+            (ROOT / "config/model-integrity-manifest.json").read_text())
+        self.assertIsInstance(integrity, dict)
+        # Seeded Lustify entries parse as trusted expectations.
+        manifest = self.menu._trusted_manifest(ROOT)
+        for rel, size in (
+                ("models/lustify/lustify-v10-krea-turbo-int8_convrot.safetensors",
+                 13148974712),
+                ("models/lustify/Qwen3VL-4B-Instruct-Q8_0.gguf", 4280406144),
+                ("models/lustify/wan_2.1_vae.safetensors", 253815318)):
+            entry = self.menu._manifest_entry(manifest, rel, size)
+            self.assertIsNotNone(entry, rel)
+            self.assertEqual(len(entry["sha256"]), 64)
+
+    def test_firstrun_nonportable_lists_three_text_models(self):
+        firstrun = load("firstrun_manifest_test", "firstrun.py")
+        import model_admin as admin
+        with tempfile.TemporaryDirectory() as d:
+            manifest = Path(d) / "model-manifest.json"
+            manifest.write_text(json.dumps([
+                {"key": key, "repo": "example/" + key, "revision": "r1",
+                 "files": [{"path": key + ".gguf", "bytes": 123}]}
+                for key in ("qwen36-35b", "qwen38-flash-next",
+                            "qwen35-397b")]))
+            with mock.patch.object(firstrun, "PORTABLE", False), \
+                    mock.patch.object(firstrun, "MANIFEST_FILE", manifest), \
+                    mock.patch.object(admin, "required_path",
+                                      lambda rel: True):
+                entries = firstrun.model_entries()
+            keys = [e["key"] for e in entries]
+            for key in ("qwen36-35b", "qwen38-flash-next", "qwen35-397b"):
+                self.assertIn(key, keys)
+
+    def test_other_version_at_same_path_is_unverified_not_mismatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for rel, size, *_ in self.menu.BUILTIN_FILES["image:lustify"]:
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with open(path, "wb") as f:
+                    f.truncate(size)  # 14135121080 B main version
+            (root / "config").mkdir()
+            (root / "config/model-integrity-manifest.json").write_text(
+                json.dumps({
+                    "models/lustify/lustify-v10-krea-turbo-int8_convrot.safetensors":
+                    [{"size": 13148974712, "sha256": "a" * 64}]}))
+            self.assertEqual(
+                self.menu.builtin_state("image:lustify", root),
+                "UNVERIFIED")
 
 class CustomEntryStateTests(unittest.TestCase):
     @classmethod

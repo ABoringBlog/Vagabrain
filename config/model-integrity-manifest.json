@@ -1,0 +1,8 @@
+{
+  "_comment": "Trusted expected SHA256 for built-in model files: {\"models/<rel path>\": {\"size\": <bytes>, \"sha256\": \"<hex>\", \"revision\": \"<source revision>\"}} or a list of such entries when one path has several legitimate versions distinguished by size. Entries must come from the model publisher or a verified deployment record, never from hashing whatever is on disk. A file whose size has no entry can only show UNVERIFIED, never READY and never HASH MISMATCH. This file is separate from config/model-manifest.json, which is firstrun's deployment list (a JSON list) of built-in text models and must not be overwritten by this dict.",
+  "models/lustify/lustify-v10-krea-turbo-int8_convrot.safetensors": [
+    {"size": 13148974712, "sha256": "0505412ed2ac568286c4bf43f8ace93f9f5a6dd7a607f47f1912a68767e6900d", "revision": "df4dd73b5e6071874ed79647a1756dd789f1a64e", "source": "kleitpon fixed-version download record (Dot, 2027-01-02); the 14135121080 B version at the same path has no trusted SHA yet and stays UNVERIFIED"}
+  ],
+  "models/lustify/Qwen3VL-4B-Instruct-Q8_0.gguf": {"size": 4280406144, "sha256": "054721f478bc5fa6beffb7f38eae575d45298f88cbb8d2f83ef675a727863eb1", "revision": "1cd86afb9a95c410a6038ab3b40d8b578c892266", "source": "Qwen fixed-version record (Dot, 2027-01-02)"},
+  "models/lustify/wan_2.1_vae.safetensors": {"size": 253815318, "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b", "revision": "ddc3310a3aea914622253a6ef0f14b114ef62f3d", "source": "Comfy-Org fixed-version record (Dot, 2027-01-02)"}
+}
